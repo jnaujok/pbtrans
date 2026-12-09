@@ -37,8 +37,10 @@ from datetime import datetime
 from typing import ClassVar
 
 from rich.text import Text
+from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
+from textual.message import Message
 from textual.widgets import DataTable, Footer, Header, RichLog, Static, TabbedContent, TabPane
 
 from .converter import ConversionResult
@@ -92,6 +94,20 @@ class Totals:
         return f"{self.converted} converted · {self.failed} failed · {self.retries} retries · {self.warnings} warnings"
 
 
+class _UiCall(Message):
+    """Run a callback on the UI thread; posted from the server thread.
+
+    ``post_message`` only queues, unlike ``call_from_thread``, which blocks
+    until the UI has run the callback. A blocked server thread could never
+    finish once the UI had stopped, which kept the process alive after quit.
+    """
+
+    def __init__(self, callback: Callable[..., object], args: tuple[object, ...]) -> None:
+        super().__init__()
+        self.callback = callback
+        self.args = args
+
+
 class _PanelLogHandler(logging.Handler):
     """Send log records to the app's log panel from any thread."""
 
@@ -120,6 +136,9 @@ class ServerApp(App[None]):
         output: One line naming where output goes (for the status bar).
         links: Tracks links for the Links tab; ``None`` hides the tab.
         clock: Time source for link ages; replaced in tests.
+        on_stop: Called on the UI thread as soon as the user quits, before the
+            screen closes; used to abort a Kafka flush that would otherwise
+            keep the server thread busy.
     """
 
     TITLE = "pbtrans"
@@ -144,6 +163,7 @@ class ServerApp(App[None]):
         output: str = "",
         links: LinkTracker | None = None,
         clock: Callable[[], float] = time.time,
+        on_stop: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.server = server
@@ -154,7 +174,11 @@ class ServerApp(App[None]):
         self.clock = clock
         self.totals = Totals()
         self.paused = False
+        self.on_stop = on_stop
         self.stop_event = threading.Event()
+        #: Clear while the server thread runs; the CLI waits for it to be set.
+        self.finished = threading.Event()
+        self.finished.set()
         self._log_handler = _PanelLogHandler(self)
         server.listeners.append(self._on_server_event)
 
@@ -190,21 +214,38 @@ class ServerApp(App[None]):
             self.set_interval(1.0, self._refresh_link_ages)
         logging.getLogger("pbtrans").addHandler(self._log_handler)
         self._refresh_status()
+        self.finished.clear()
         self.run_worker(self._serve, thread=True, exclusive=True, name="server")
 
     def on_unmount(self) -> None:
         """Stop the server thread and detach logging."""
-        self.stop_event.set()
+        self.stop()
         logging.getLogger("pbtrans").removeHandler(self._log_handler)
+
+    def stop(self) -> None:
+        """Tell the server thread to finish: no new files, abort waits."""
+        if self.stop_event.is_set():
+            return
+        self.stop_event.set()
+        if self.on_stop is not None:
+            self.on_stop()
+
+    async def action_quit(self) -> None:
+        """Stop the server first, then close the screen."""
+        self.stop()
+        self.exit()
 
     # ---------------------------------------------------------- server
 
     def _serve(self) -> None:
         """Worker thread: scan until the app stops; skip scans while paused."""
-        while not self.stop_event.is_set():
-            if not self.paused:
-                self.server.scan_once()
-            self.stop_event.wait(self.poll_interval)
+        try:
+            while not self.stop_event.is_set():
+                if not self.paused:
+                    self.server.scan_once(self.stop_event)
+                self.stop_event.wait(self.poll_interval)
+        finally:
+            self.finished.set()
 
     def _on_server_event(self, event: ServerEvent) -> None:
         """Listener, called on the server thread."""
@@ -214,8 +255,12 @@ class ServerApp(App[None]):
         """Run ``callback`` on the UI thread, from whichever thread we are on."""
         if threading.get_ident() == self._thread_id:
             callback(*args)
-        else:
-            self.call_from_thread(callback, *args)
+        elif not self.stop_event.is_set():  # nobody is watching any more
+            self.post_message(_UiCall(callback, args))
+
+    @on(_UiCall)
+    def _run_ui_call(self, message: _UiCall) -> None:
+        message.callback(*message.args)
 
     # ------------------------------------------------------ UI updates
 

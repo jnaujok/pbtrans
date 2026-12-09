@@ -382,6 +382,10 @@ def _serve(
     return EXIT_OK
 
 
+#: How long quitting waits for the server thread and for Kafka.
+SHUTDOWN_WAIT_SECONDS = 5.0
+
+
 def _run_tui(server: FolderServer, args: argparse.Namespace, publisher: Publisher | None, err: TextIO) -> int:
     """Run server mode inside the Textual interface."""
     try:
@@ -413,10 +417,16 @@ def _run_tui(server: FolderServer, args: argparse.Namespace, publisher: Publishe
         destination=destination,
         output="→ " + " and ".join(destinations),
         links=LinkTracker(link_sources) if link_sources else None,
+        on_stop=publisher.abort if publisher is not None else None,
     )
     app.run()
+    app.stop()  # also covers the app ending some other way (e.g. a crash)
+    # The server thread ends within one file (a Kafka flush is aborted), so
+    # this wait is short; never close the producer while it may still be used.
+    if not app.finished.wait(SHUTDOWN_WAIT_SECONDS):
+        print("warning: the server thread did not stop in time", file=err)
     if publisher is not None:
-        publisher.close()
+        publisher.close(SHUTDOWN_WAIT_SECONDS)
     print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
     return EXIT_OK
 

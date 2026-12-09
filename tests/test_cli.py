@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -270,8 +271,8 @@ class TestServerMode:
         real_scan = FolderServer.scan_once
         scans = {"n": 0}
 
-        def scan(self: FolderServer) -> int:
-            handled = real_scan(self)
+        def scan(self: FolderServer, stop: threading.Event | None = None) -> int:
+            handled = real_scan(self, stop)
             scans["n"] += 1
             if scans["n"] >= 2:
                 raise KeyboardInterrupt
@@ -319,10 +320,10 @@ class TestServerMode:
         output = inbox / "m-PROTOBUF-1_1_PositionReport.xml"
         real_scan, scans = FolderServer.scan_once, {"n": 0}
 
-        def scan(self: FolderServer) -> int:
+        def scan(self: FolderServer, stop: threading.Event | None = None) -> int:
             if output.exists():
                 os.utime(output, (1, 1))  # old enough to be picked up, were it not ignored
-            handled = real_scan(self)
+            handled = real_scan(self, stop)
             scans["n"] += 1
             if scans["n"] >= 5:
                 raise KeyboardInterrupt
@@ -447,8 +448,8 @@ class TestServerWithKafka:
         real_scan = FolderServer.scan_once
         scans = {"n": 0}
 
-        def scan(self: FolderServer) -> int:
-            handled = real_scan(self)
+        def scan(self: FolderServer, stop: threading.Event | None = None) -> int:
+            handled = real_scan(self, stop)
             scans["n"] += 1
             if scans["n"] >= 2:
                 raise KeyboardInterrupt
@@ -502,7 +503,11 @@ class TestServerWithKafka:
         data_dir: Path,
         tmp_path: Path,
         kafka: FakeKafka,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        from pbtrans import publish
+
+        monkeypatch.setattr(publish, "FLUSH_TIMEOUT_SECONDS", 0.2)
         kafka.stuck = 1  # the broker never confirms
         inbox = self.inbox(tmp_path, data_dir)
         code, _, err = run(*base_args, "--kafka", "--server", str(inbox), "--poll-interval", "0", "--settle", "0")
@@ -542,6 +547,7 @@ class TestTui:
 
             seen["output"] = self.output
             seen["links"] = self.links is not None
+            seen["on_stop"] = self.on_stop
             assert self.destination is not None
             make = lambda name: ConversionResult(name, name, ET.Element(name), "")  # noqa: E731
             seen["dest"] = [self.destination(make("PositionReport")), self.destination(make("Skipped"))]
@@ -553,7 +559,24 @@ class TestTui:
         assert seen["output"] == f"→ Kafka and files in {outbox}"
         assert seen["dest"] == ["PositionReport", "not published"]
         assert seen["links"] is True
+        assert seen["on_stop"] is not None  # aborts the Kafka flush on quit
         assert "stopped: 0 converted, 0 failed" in err
+
+    def test_warns_if_server_thread_hangs(
+        self, base_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("textual")
+        from pbtrans import cli
+        from pbtrans.tui import ServerApp
+
+        def fake_run(self: ServerApp) -> None:
+            self.finished.clear()  # as if the server thread never returned
+
+        monkeypatch.setattr(ServerApp, "run", fake_run)
+        monkeypatch.setattr(cli, "SHUTDOWN_WAIT_SECONDS", 0.01)
+        code, _, err = run(*base_args, "--server", str(tmp_path), "--tui", "-o", str(tmp_path / "out"))
+        assert code == EXIT_OK
+        assert "did not stop in time" in err
 
     def test_files_only_destination(
         self, base_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch

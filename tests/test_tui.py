@@ -229,3 +229,47 @@ class TestLinksTab:
             assert not app.query("#links")
 
         run(app, scenario)
+
+
+class TestQuit:
+    def test_quit_stops_server_thread_and_calls_on_stop(self, server: FolderServer, tmp_path: Path) -> None:
+        stopped: list[bool] = []
+        app = ServerApp(server, poll_interval=0.01, on_stop=lambda: stopped.append(True))
+
+        async def scenario(pilot: object) -> None:
+            await wait_for(pilot, lambda: not app.finished.is_set() and app.workers)
+            await pilot.press("q")  # type: ignore[attr-defined]
+
+        run(app, scenario)
+        assert app.finished.wait(5)
+        assert app.stop_event.is_set()
+        assert stopped == [True]
+        app.stop()  # a second stop is a no-op
+        assert stopped == [True]
+
+    def test_quit_while_busy_scanning(self, server: FolderServer, tmp_path: Path) -> None:
+        # A scan that keeps reporting until told to stop: quit must still end it,
+        # and late reports must not block on a UI that has gone away.
+        import threading
+
+        def busy_scan(stop: threading.Event | None = None) -> int:
+            while stop is not None and not stop.is_set():
+                for listener in server.listeners:
+                    listener(ServerEvent("failed", tmp_path / "x", error="boom"))
+                time.sleep(0.01)
+            for listener in server.listeners:  # after the quit: must be dropped
+                listener(ServerEvent("failed", tmp_path / "late", error="boom"))
+            return 0
+
+        server.scan_once = busy_scan  # type: ignore[method-assign]
+        app = ServerApp(server, poll_interval=0.01)
+
+        async def scenario(pilot: object) -> None:
+            await wait_for(pilot, lambda: "boom" in log_text(app))
+            await pilot.press("q")  # type: ignore[attr-defined]
+
+        run(app, scenario)
+        assert app.finished.wait(5)
+
+    def test_finished_is_set_when_never_started(self, server: FolderServer) -> None:
+        assert ServerApp(server).finished.is_set()

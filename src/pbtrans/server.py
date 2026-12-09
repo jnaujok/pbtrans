@@ -131,8 +131,12 @@ class FolderServer:
         """
         self._ignored.add(path.resolve())
 
-    def scan_once(self) -> int:
+    def scan_once(self, stop: threading.Event | None = None) -> int:
         """Look at the folder once and handle every settled file.
+
+        Args:
+            stop: When set, the scan ends before the next file, so a quit
+                takes effect after at most one file instead of a whole backlog.
 
         Returns:
             How many files were handled (converted or failed) in this scan.
@@ -141,6 +145,8 @@ class FolderServer:
         now = self.clock()
         current: dict[Path, _Seen] = {}
         for path in sorted(self.watch_dir.glob(self.pattern)):
+            if stop is not None and stop.is_set():
+                break
             if not path.is_file() or path in self._done:
                 continue
             if self._ignored and path.resolve() in self._ignored:
@@ -170,7 +176,7 @@ class FolderServer:
         """
         LOG.info("watching %s for %s", self.watch_dir, self.pattern)
         while not stop.is_set():
-            self.scan_once()
+            self.scan_once(stop)
             stop.wait(poll_interval)
 
     def _handle(self, path: Path) -> bool:

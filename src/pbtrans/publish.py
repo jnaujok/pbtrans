@@ -20,7 +20,10 @@ Design notes:
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -48,6 +51,11 @@ DEFAULT_HOST, DEFAULT_PORT = "localhost", "9092"
 
 #: How long :meth:`Publisher.close` waits for outstanding deliveries.
 FLUSH_TIMEOUT_SECONDS = 30.0
+
+LOG = logging.getLogger(__name__)
+
+#: Flushes wait in slices this long, so :meth:`Publisher.abort` takes effect quickly.
+FLUSH_STEP_SECONDS = 0.25
 
 
 class PublishError(RuntimeError):
@@ -189,6 +197,18 @@ class Publisher:
     pretty: bool = False
     sent: int = 0
     failures: list[str] = field(default_factory=list)
+    _aborted: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def abort(self) -> None:
+        """Stop waiting for the broker: the current and later flushes give up.
+
+        Called when the user quits. Without it a flush against an unreachable
+        broker would hold the server thread for the full timeout, once per
+        queued file, so the program seemed to ignore the quit. Records still
+        queued are purged, so their files stay in the folder and are sent on
+        the next run (at-least-once delivery is unchanged).
+        """
+        self._aborted.set()
 
     def publish(self, result: ConversionResult) -> str | None:
         """Queue one result; return its topic, or ``None`` if it is skipped.
@@ -214,7 +234,7 @@ class Publisher:
         self.producer.poll(0)
         return topic
 
-    def flush(self, timeout: float = FLUSH_TIMEOUT_SECONDS) -> None:
+    def flush(self, timeout: float | None = None) -> None:
         """Wait for every queued record and report failures since the last flush.
 
         Server mode calls this after each file, so a file is archived only
@@ -222,20 +242,45 @@ class Publisher:
         some records of a file fail, the whole file is retried and the
         records that did arrive are sent again.
 
+        Args:
+            timeout: Seconds to wait; default :data:`FLUSH_TIMEOUT_SECONDS`.
+
         Raises:
             PublishError: If records were rejected or still queued at timeout.
         """
-        remaining = self.producer.flush(timeout)
+        if timeout is None:
+            timeout = FLUSH_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
+        remaining = self.producer.flush(0)
+        while remaining and not self._aborted.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            remaining = self.producer.flush(min(FLUSH_STEP_SECONDS, left))
+        if remaining and self._aborted.is_set():
+            self._purge()
         problems, self.failures = self.failures, []
         if remaining:
-            problems.append(f"{remaining} record(s) still undelivered after {timeout:g} s")
+            why = "when stopped" if self._aborted.is_set() else f"after {timeout:g} s"
+            problems.append(f"{remaining} record(s) still undelivered {why}")
         if problems:
             msg = f"{len(problems)} Kafka delivery problem(s): " + "; ".join(problems)
             raise PublishError(msg)
 
-    def close(self, timeout: float = FLUSH_TIMEOUT_SECONDS) -> None:
+    def close(self, timeout: float | None = None) -> None:
         """Flush before exiting; same errors as :meth:`flush`."""
         self.flush(timeout)
+
+    def _purge(self) -> None:
+        """Drop queued records so the client's threads have nothing left to send."""
+        purge = getattr(self.producer, "purge", None)
+        if purge is None:
+            return
+        try:
+            purge()
+            self.producer.poll(0)  # deliver the purge callbacks
+        except Exception:  # best effort while shutting down
+            LOG.debug("purging the Kafka queue failed", exc_info=True)
 
     def _delivered(self, error: Any, message: Any) -> None:
         """Delivery callback: remember failures, ignore successes."""
