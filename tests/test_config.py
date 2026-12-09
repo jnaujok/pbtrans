@@ -7,7 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from pbtrans.config import ConfigError, KafkaSettings, Transform, config_from_dict, load_config, merge_dicts
+from pbtrans.config import (
+    ConfigError,
+    KafkaSettings,
+    LinkColumn,
+    LinkSource,
+    Transform,
+    config_from_dict,
+    load_config,
+    merge_dicts,
+)
 
 
 class TestMergeDicts:
@@ -194,3 +203,54 @@ class TestKafkaSettings:
     def test_validation(self, kafka: object, message: str) -> None:
         with pytest.raises(ConfigError, match=message):
             config_from_dict({"kafka": kafka})
+
+
+class TestLinkSources:
+    def test_parse(self) -> None:
+        config = config_from_dict(
+            {
+                "links": [
+                    {
+                        "message": "Status",
+                        "items": "body.entries",
+                        "key": "peer.label",
+                        "columns": {
+                            "Quality": "quality",
+                            "Bearing": {"path": "bearing", "scale": 2, "wrap": "180", "format": ".1f"},
+                            "Plain": {"path": "p"},
+                        },
+                    },
+                    {"message": "Other", "key": "id"},
+                ]
+            }
+        )
+        status, other = config.links
+        assert status == LinkSource(
+            "Status",
+            "body.entries",
+            "peer.label",
+            {
+                "Quality": LinkColumn("quality"),
+                "Bearing": LinkColumn("bearing", Transform(2.0, None, (-180.0, 180.0)), ".1f"),
+                "Plain": LinkColumn("p"),
+            },
+        )
+        assert other == LinkSource("Other", "", "id", {})
+
+    @pytest.mark.parametrize(
+        ("links", "message"),
+        [
+            ({}, "links must be an array"),
+            ([{"key": "k"}], "must be a table with 'message' and 'key'"),
+            (["x"], "must be a table with 'message' and 'key'"),
+            ([{"message": "M", "key": "k", "colour": 1}], "unknown option"),
+            ([{"message": "M", "key": "k", "columns": []}], "columns must be a table"),
+            ([{"message": "M", "key": "k", "columns": {"A": 1}}], "must be a field path or a table"),
+            ([{"message": "M", "key": "k", "columns": {"A": {"path": "a", "unit": "deg"}}}], "unknown option"),
+            ([{"message": "M", "key": "k", "columns": {"A": {"path": "a", "format": "zz"}}}], "format 'zz'"),
+            ([{"message": "M", "key": "k", "columns": {"A": {"path": "a", "wrap": "tau"}}}], "unknown range"),
+        ],
+    )
+    def test_validation(self, links: object, message: str) -> None:
+        with pytest.raises(ConfigError, match=message):
+            config_from_dict({"links": links})

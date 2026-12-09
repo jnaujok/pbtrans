@@ -142,6 +142,30 @@ poetry run pbtrans convert -p feed.proto -c pbtrans.toml --server /data/incoming
 The interface owns the terminal, so it needs `-o DIR` and/or `--kafka` as somewhere
 to send output.
 
+#### Live link view
+
+With `[[links]]` in the config, a **Links** tab shows one row per communication link,
+updated as messages arrive. Each row merges whatever every configured message says
+about that link, and shows how many reports it has had and how long ago the last
+one came. Ages turn yellow after 10 s and red after 60 s, so a silent link stands
+out. Link details come from the decoded protobuf, so they don't need a place in the
+UCI schema.
+
+```toml
+[[links]]
+message = "RadioStatus"              # protobuf message carrying link entries
+items = "body.peers"                 # repeated field: one entry per link
+key = "peer_id.label"                # identifies the link; rows merge on it
+[links.columns]                      # label -> field path, relative to an entry
+"Quality" = { path = "quality", format = ".1f" }
+"Bearing (°)" = { path = "bearing", scale = 57.29577951308232, wrap = "180", format = ".2f" }
+"State" = "state"
+```
+
+Paths are dotted protobuf field names (`LinkQuality` also finds `link_quality`).
+Columns take the same `scale`, `offset` and `wrap` options as transforms, plus a
+number `format`. Leave out `items` when the message itself describes a single link.
+
 ### Publishing to Kafka
 
 Add `--kafka`, with files or with `--server`, to publish each converted message to

@@ -376,8 +376,15 @@ def _run_tui(server: FolderServer, args: argparse.Namespace, publisher: Publishe
             return "not published"
         return topic_for(result, publisher.settings)
 
+    from .links import LinkTracker  # noqa: PLC0415
+
+    link_sources = server.pipeline.config.links
     app = ServerApp(
-        server, poll_interval=args.poll_interval, destination=destination, output="→ " + " and ".join(destinations)
+        server,
+        poll_interval=args.poll_interval,
+        destination=destination,
+        output="→ " + " and ".join(destinations),
+        links=LinkTracker(link_sources) if link_sources else None,
     )
     app.run()
     if publisher is not None:

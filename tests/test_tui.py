@@ -166,3 +166,66 @@ class TestServerApp:
         monkeypatch.setattr(app, "call_on_ui", boom)
         app._log_handler.emit(logging.LogRecord("pbtrans", logging.ERROR, "", 0, "x", None, None))
         assert len(handled) == 1
+
+
+class TestLinksTab:
+    def make_app(self, server: FolderServer, clock: list[float]) -> ServerApp:
+        from pbtrans.config import LinkColumn, LinkSource
+        from pbtrans.links import LinkTracker
+
+        source = LinkSource("RadioStatus", "entries", "peer", {"Quality": LinkColumn("quality", format=".1f")})
+        return ServerApp(server, poll_interval=60, links=LinkTracker([source]), clock=lambda: clock[0])
+
+    @staticmethod
+    def radio(*entries: tuple[str, float]) -> ConversionResult:
+        import xml.etree.ElementTree as ET
+
+        from pbtrans.decoder import ProtoField, ProtoNode
+
+        items = [
+            ProtoNode(
+                "t.Entry",
+                [
+                    ProtoField("peer", "peer", "scalar", [p], True),
+                    ProtoField("quality", "quality", "scalar", [q], True),
+                ],
+            )
+            for p, q in entries
+        ]
+        node = ProtoNode("pkg.RadioStatus", [ProtoField("entries", "entries", "message", items, True, repeated=True)])
+        return ConversionResult("RadioStatus", node.type_name, ET.Element("x"), "", source=node)
+
+    def test_rows_update_in_place_and_age(self, server: FolderServer, tmp_path: Path) -> None:
+        clock = [100.0]
+        app = self.make_app(server, clock)
+
+        async def scenario(pilot: object) -> None:
+            table = app.query_one("#links", DataTable)
+            app.record_event(ServerEvent("converted", tmp_path / "1", [self.radio(("b", 1.0), ("a", 2.0))]))
+            await pilot.pause()  # type: ignore[attr-defined]
+            assert [table.get_row_at(i)[:2] for i in range(table.row_count)] == [["a", "2.0"], ["b", "1.0"]]
+            clock[0] = 115.0
+            app.record_event(ServerEvent("converted", tmp_path / "2", [self.radio(("a", 3.5))]))
+            await pilot.pause()  # type: ignore[attr-defined]
+            a, b = table.get_row_at(0), table.get_row_at(1)
+            assert a[1] == "3.5"
+            assert a[3] == "2"  # reports
+            assert str(a[4]) == "0 s"
+            clock[0] = 200.0
+            app._refresh_link_ages()
+            assert str(table.get_row_at(1)[4]) == "100 s"
+            assert table.get_row_at(1)[4].style == "red"
+            clock[0] = 100.0 + 600
+            app._refresh_link_ages()
+            assert str(table.get_row_at(1)[4]) == "10 min"
+            assert b[0] == "b"
+
+        run(app, scenario)
+
+    def test_no_links_tab_without_config(self, server: FolderServer) -> None:
+        app = ServerApp(server, poll_interval=60)
+
+        async def scenario(pilot: object) -> None:
+            assert not app.query("#links")
+
+        run(app, scenario)

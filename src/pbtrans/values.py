@@ -25,6 +25,7 @@ from .naming import match_enum_value, match_name
 __all__ = [
     "SimpleTypeInfo",
     "ValueConversionError",
+    "apply_numeric_transform",
     "format_datetime",
     "format_duration",
     "format_value",
@@ -112,7 +113,7 @@ def format_value(value: Any, target: SimpleTypeInfo, options: FormatOptions | No
         ValueConversionError: If the value does not fit the type.
     """
     opts = options or FormatOptions()
-    value = _apply_numeric_transform(value, opts)
+    value = apply_numeric_transform(value, opts)
     if target.enumerations:
         return _format_enumeration(value, target, opts)
     formatter = _FORMATTERS.get(target.builtin)
@@ -132,7 +133,7 @@ def format_value(value: Any, target: SimpleTypeInfo, options: FormatOptions | No
 # ---------------------------------------------------------------- helpers
 
 
-def _apply_numeric_transform(value: Any, opts: FormatOptions) -> Any:
+def apply_numeric_transform(value: Any, opts: FormatOptions) -> Any:
     """Apply ``scale``/``offset``/``wrap`` to plain numbers (never to bools or enums)."""
     if (opts.scale is None and opts.offset is None and opts.wrap is None) or isinstance(value, bool):
         return value
