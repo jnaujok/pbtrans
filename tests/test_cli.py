@@ -453,7 +453,7 @@ class TestTui:
         monkeypatch.setitem(sys.modules, "pbtrans.tui", None)  # makes the import fail
         code, _, err = run(*base_args, "--server", str(tmp_path), "--tui", "-o", str(tmp_path / "out"))
         assert code == EXIT_ERROR
-        assert "--extras tui" in err
+        assert "Textual, which is not installed" in err
 
     def test_runs_app_with_destinations(
         self, base_args: list[str], tmp_path: Path, kafka: FakeKafka, monkeypatch: pytest.MonkeyPatch, config_file: Path

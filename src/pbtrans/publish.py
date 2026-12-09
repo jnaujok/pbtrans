@@ -2,7 +2,7 @@
 
 Design notes:
 
-* The Kafka client (``confluent-kafka``) is an optional extra, imported only
+* The Kafka client (``confluent-kafka``) is a runtime dependency, imported only
   when a real producer is built. Everything else here works with any object
   that has ``produce``/``poll``/``flush`` (the :class:`Producer` protocol), so
   tests use a fake and never need a broker.
@@ -158,7 +158,7 @@ def make_producer(settings: KafkaSettings, servers: str | None = None) -> Produc
     try:
         import confluent_kafka  # noqa: PLC0415 - optional dependency
     except ImportError as exc:
-        msg = "Kafka publishing needs confluent-kafka: poetry install --extras kafka"
+        msg = "Kafka publishing needs confluent-kafka, which is not installed (reinstall pbtrans with its dependencies)"
         raise KafkaUnavailableError(msg) from exc
     # Client settings first, so the chosen server list always wins.
     config: dict[str, str] = {**settings.client, "bootstrap.servers": bootstrap_servers(settings, servers)}

@@ -35,8 +35,41 @@ Adding a message is a config entry. See [Mapping config](#mapping-config).
 ```bash
 git clone https://github.com/jnaujok/pbtrans.git
 cd pbtrans
-poetry install                     # extras: validate (full XSD validation), kafka, tui
+poetry install                     # runtime only; add --extras validate for full XSD checks
 ```
+
+A runtime install is **14 wheels (about 8 MB)**: pbtrans, its two protobuf libraries,
+the Kafka client, Textual and their dependencies. Test and lint tools are in the
+optional Poetry groups `test` and `dev`, which `poetry install` skips.
+
+### Offline (air-gapped) install
+
+Build a wheelhouse on a connected machine with the **same OS, CPU architecture and
+Python version** as the target. Only `confluent-kafka` is platform-specific; every
+other wheel is pure Python.
+
+```bash
+# connected machine
+poetry build                                   # dist/pbtrans-<version>-py3-none-any.whl
+pip wheel dist/pbtrans-*.whl -w wheelhouse     # pbtrans plus its 13 runtime dependencies
+# add --extras: pip wheel "dist/pbtrans-<version>-py3-none-any.whl[validate]" -w wheelhouse
+tar czf pbtrans-wheelhouse.tgz wheelhouse
+```
+
+Building for a different target? Use `pip download` with `--only-binary=:all:
+--platform manylinux_2_28_x86_64 --python-version 3.12 -d wheelhouse` and the same
+requirement.
+
+```bash
+# air-gapped machine
+tar xzf pbtrans-wheelhouse.tgz
+python3 -m venv /opt/pbtrans && /opt/pbtrans/bin/pip install --no-index --find-links wheelhouse pbtrans
+/opt/pbtrans/bin/pbtrans --version
+```
+
+`poetry.lock` lists every published wheel for every platform (about 470 file hashes),
+so that a locked install is reproducible anywhere. That list isn't what gets installed;
+one install needs one wheel per package.
 
 Get the UCI schema (the two XSD files are enough):
 
@@ -125,8 +158,7 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
 
 ### Terminal interface
 
-Add `--tui` to server mode to watch it work on one screen. Install it first with
-`poetry install --extras tui`.
+Add `--tui` to server mode to watch it work on one screen.
 
 ```bash
 poetry run pbtrans convert -p feed.proto -c pbtrans.toml --server /data/incoming --kafka --tui
@@ -169,7 +201,7 @@ number `format`. Leave out `items` when the message itself describes a single li
 ### Publishing to Kafka
 
 Add `--kafka`, with files or with `--server`, to publish each converted message to
-Kafka. Install the client first with `poetry install --extras kafka`.
+Kafka.
 
 ```bash
 export KAFKA_HOST=kafka.example KAFKA_PORT=9092
@@ -279,7 +311,7 @@ for result in pipeline.convert_file("message.binpb"):
 ## Development
 
 ```bash
-poetry install --extras validate
+poetry install --with dev,test --extras validate
 poetry run pytest                  # unit tests, ~99% coverage
 poetry run ruff check src tests && poetry run ruff format --check src tests
 poetry run mypy                    # strict
