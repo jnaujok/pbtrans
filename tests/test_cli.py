@@ -292,3 +292,150 @@ class TestServerMode:
         thread.start()
         thread.join()
         assert calls == []
+
+
+class FakeKafka:
+    """Stands in for confluent_kafka.Producer; records what was sent."""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, bytes | None, bytes | None]] = []
+        self.servers: str | None = None
+        self.stuck = 0  # records flush() reports as undelivered
+
+    def produce(self, topic: str, *, value: bytes, key: bytes | None, on_delivery: object) -> None:
+        self.records.append((topic, key, value))
+
+    def poll(self, timeout: float = 0) -> int:
+        return 0
+
+    def flush(self, timeout: float = 0) -> int:
+        return self.stuck
+
+
+@pytest.fixture
+def kafka(monkeypatch: pytest.MonkeyPatch) -> FakeKafka:
+    from pbtrans import publish
+
+    fake = FakeKafka()
+
+    def make(settings: object, servers: str | None = None) -> FakeKafka:
+        fake.servers = servers
+        return fake
+
+    monkeypatch.setattr(publish, "make_producer", make)
+    return fake
+
+
+class TestKafka:
+    def test_publishes_and_keeps_stdout_quiet(self, base_args: list[str], data_dir: Path, kafka: FakeKafka) -> None:
+        code, out, err = run(*base_args, "--kafka", "--bootstrap-servers", "b:1", str(data_dir / "position.txtpb"))
+        assert code == EXIT_OK, err
+        assert out == ""
+        assert kafka.servers == "b:1"
+        [(topic, key, value)] = kafka.records
+        assert topic == "PositionReport"
+        assert key == b"0F8FAD5BD9CB469FA16570867728950E"
+        assert value is not None and b"<PositionReport" in value
+        assert "to PositionReport" in err
+        assert "delivered 1 message(s) to Kafka" in err
+
+    def test_publish_and_write(
+        self,
+        base_args: list[str],
+        data_dir: Path,
+        tmp_path: Path,
+        kafka: FakeKafka,
+    ) -> None:
+        target = tmp_path / "out.xml"
+        code, _, err = run(*base_args, "--kafka", "-o", str(target), str(data_dir / "position.txtpb"))
+        assert code == EXIT_OK, err
+        assert target.exists()
+        assert len(kafka.records) == 1
+
+    def test_skipped_message(
+        self,
+        base_args: list[str],
+        data_dir: Path,
+        config_file: Path,
+        kafka: FakeKafka,
+    ) -> None:
+        config_file.write_text(config_file.read_text() + '\n[kafka]\nskip = ["PositionReport"]\n')
+        code, _, err = run(*base_args, "--kafka", str(data_dir / "position.txtpb"))
+        assert code == EXIT_OK, err
+        assert kafka.records == []
+        assert "skipped" in err
+        assert "delivered 0 message(s)" in err
+
+
+class TestServerWithKafka:
+    """Server mode publishing, with the fake producer."""
+
+    @pytest.fixture
+    def two_scans(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from pbtrans.server import FolderServer
+
+        real_scan = FolderServer.scan_once
+        scans = {"n": 0}
+
+        def scan(self: FolderServer) -> int:
+            handled = real_scan(self)
+            scans["n"] += 1
+            if scans["n"] >= 2:
+                raise KeyboardInterrupt
+            return handled
+
+        monkeypatch.setattr(FolderServer, "scan_once", scan)
+
+    def inbox(self, tmp_path: Path, data_dir: Path) -> Path:
+        folder = tmp_path / "in"
+        folder.mkdir()
+        (folder / "m-PROTOBUF-1.txtpb").write_text((data_dir / "position.txtpb").read_text())
+        os.utime(folder / "m-PROTOBUF-1.txtpb", (1, 1))
+        return folder
+
+    @pytest.mark.usefixtures("two_scans")
+    def test_server_publishes_quietly(
+        self,
+        base_args: list[str],
+        data_dir: Path,
+        tmp_path: Path,
+        kafka: FakeKafka,
+    ) -> None:
+        inbox = self.inbox(tmp_path, data_dir)
+        code, out, err = run(*base_args, "--kafka", "--server", str(inbox), "--poll-interval", "0", "--settle", "0")
+        assert code == EXIT_OK, err
+        assert out == ""
+        assert [r[0] for r in kafka.records] == ["PositionReport"]
+        assert "published m-PROTOBUF-1.txtpb (PositionReport) to PositionReport" in err
+        assert (inbox / "processed" / "m-PROTOBUF-1.txtpb").exists()
+
+    @pytest.mark.usefixtures("two_scans")
+    def test_server_publishes_and_writes(
+        self,
+        base_args: list[str],
+        data_dir: Path,
+        tmp_path: Path,
+        kafka: FakeKafka,
+    ) -> None:
+        inbox, outbox = self.inbox(tmp_path, data_dir), tmp_path / "out"
+        code, _, err = run(
+            *base_args, "--kafka", "--server", str(inbox), "-o", str(outbox), "--poll-interval", "0", "--settle", "0"
+        )
+        assert code == EXIT_OK, err
+        assert len(kafka.records) == 1
+        assert (outbox / "m-PROTOBUF-1_1_PositionReport.xml").exists()
+
+    @pytest.mark.usefixtures("two_scans")
+    def test_undelivered_file_stays_for_retry(
+        self,
+        base_args: list[str],
+        data_dir: Path,
+        tmp_path: Path,
+        kafka: FakeKafka,
+    ) -> None:
+        kafka.stuck = 1  # the broker never confirms
+        inbox = self.inbox(tmp_path, data_dir)
+        code, _, err = run(*base_args, "--kafka", "--server", str(inbox), "--poll-interval", "0", "--settle", "0")
+        assert code == EXIT_OK, err
+        assert "stopped: 0 converted, 0 failed" in err
+        assert (inbox / "m-PROTOBUF-1.txtpb").exists()

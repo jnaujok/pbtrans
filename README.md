@@ -35,7 +35,7 @@ Adding a message is a config entry. See [Mapping config](#mapping-config).
 ```bash
 git clone https://github.com/jnaujok/pbtrans.git
 cd pbtrans
-poetry install                     # add --extras validate for full XSD validation
+poetry install                     # extras: validate (full XSD validation), kafka (publishing)
 ```
 
 Get the UCI schema (the two XSD files are enough):
@@ -90,7 +90,8 @@ Output (abridged):
 ```text
 pbtrans convert -p SCHEMA [-p SCHEMA...] [-I DIR] [--xsd XSD] [-c CONFIG]
                 [-m ENVELOPE] [-f auto|text|binary|delimited] [-o OUT]
-                [--strict] [--salvage] [--validate] INPUT [INPUT...]
+                [--strict] [--salvage] [--validate] [--kafka]
+                [--bootstrap-servers HOST:PORT] INPUT [INPUT...]
 pbtrans convert ... --server DIR [--pattern GLOB] [--poll-interval SEC]
                 [--settle SEC] [--keep] [-o OUTDIR]
 pbtrans list-messages -p SCHEMA [-I DIR]
@@ -121,6 +122,36 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
   them in place.
 * Output goes to stdout, or to one file per message in `-o OUTDIR`. If the output
   can't be written, the file stays in the folder and is retried.
+
+### Publishing to Kafka
+
+Add `--kafka`, with files or with `--server`, to publish each converted message to
+Kafka. Install the client first with `poetry install --extras kafka`.
+
+```bash
+export KAFKA_HOST=kafka.example KAFKA_PORT=9092
+poetry run pbtrans convert -p feed.proto -c pbtrans.toml --kafka --server /data/incoming
+```
+
+* **Topics** are named after the UCI message, for example `PositionReportDetailed`.
+* **Broker:** `--bootstrap-servers` wins, then `KAFKA_HOST`/`KAFKA_PORT`, then
+  `[kafka].bootstrap_servers`. The fallback is `localhost:9092`.
+* **Keys:** each record is keyed on the sending system's UUID, so one system's
+  messages stay in order.
+* **Delivery:** in server mode a file is archived only after the broker confirms its
+  messages. A file that can't be delivered stays put and is retried, so delivery is
+  at least once.
+* **Output:** with `--kafka`, stdout stays quiet. Add `-o` to also keep the XML.
+
+```toml
+[kafka]
+topic = "{message}"                          # template; {proto} is also available
+topics = { PositionReport = "positions" }    # fixed names for some messages
+skip = ["LinkMeasurements"]                  # converted but never published
+key = "system_id"                            # or "none"
+[kafka.client]                               # passed straight to the client
+"security.protocol" = "SASL_SSL"
+```
 
 `show-uci` prints the element tree of a UCI message. Its paths are the keys used in
 the mapping config:

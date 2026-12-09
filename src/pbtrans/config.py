@@ -40,6 +40,7 @@ __all__ = [
     "WRAP_SHORTHANDS",
     "ConfigError",
     "Conversion",
+    "KafkaSettings",
     "MappingConfig",
     "MessageMapping",
     "Transform",
@@ -123,6 +124,48 @@ class Conversion:
     salvage: bool = False
 
 
+#: Placeholders allowed in ``[kafka].topic``. ``message`` is the UCI message
+#: name (e.g. ``PositionReportDetailed``); ``proto`` is the short protobuf
+#: message name it came from.
+TOPIC_PLACEHOLDERS = frozenset({"message", "proto"})
+
+#: Default ``[kafka].topic`` template.
+DEFAULT_TOPIC = "{message}"
+
+#: Values accepted for ``[kafka].key``.
+KAFKA_KEYS = frozenset({"system_id", "none"})
+
+
+@dataclass(slots=True)
+class KafkaSettings:
+    """Where and how converted messages are published.
+
+    Attributes:
+        bootstrap_servers: Comma-separated ``host:port`` list. The
+            ``KAFKA_HOST``/``KAFKA_PORT`` environment variables and
+            ``--bootstrap-servers`` override it; the fallback is
+            ``localhost:9092``.
+        topic: Topic name template. The default, ``{message}``, names each
+            topic after its UCI message (``PositionReportDetailed``). See
+            :data:`TOPIC_PLACEHOLDERS`.
+        topics: UCI message name -> fixed topic, overriding ``topic``.
+        skip: UCI message names that are converted but never published.
+        key: ``system_id`` keys each record on the sending system's UUID
+            (``MessageHeader/SystemID/UUID``) so one system's messages stay in
+            order within a partition; ``none`` sends unkeyed records.
+        client: Extra settings passed unchanged to the Kafka client, for
+            example ``"security.protocol" = "SASL_SSL"``. Keep secrets out
+            of committed files; use environment-specific configs.
+    """
+
+    bootstrap_servers: str = ""
+    topic: str = DEFAULT_TOPIC
+    topics: dict[str, str] = field(default_factory=dict)
+    skip: frozenset[str] = frozenset()
+    key: str = "system_id"
+    client: dict[str, str] = field(default_factory=dict)
+
+
 @dataclass(slots=True)
 class MappingConfig:
     """The complete, merged configuration.
@@ -136,6 +179,7 @@ class MappingConfig:
         defaults: XSD path -> value, applied to every UCI message.
         enums: Protobuf enum value -> XSD value, applied everywhere.
         conversion: Global options.
+        kafka: Publishing options (``[kafka]``).
     """
 
     envelope_message: str = ""
@@ -145,6 +189,7 @@ class MappingConfig:
     defaults: dict[str, Any] = field(default_factory=dict)
     enums: dict[str, str] = field(default_factory=dict)
     conversion: Conversion = field(default_factory=Conversion)
+    kafka: KafkaSettings = field(default_factory=KafkaSettings)
 
     def mapping_for(self, proto_name: str) -> MessageMapping | None:
         """Find the mapping for a protobuf message (full or short name, any case).
@@ -278,7 +323,7 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
     Raises:
         ConfigError: On unknown sections or wrongly typed values.
     """
-    known = {"envelope", "messages", "aliases", "defaults", "enums", "conversion"}
+    known = {"envelope", "messages", "aliases", "defaults", "enums", "conversion", "kafka"}
     unknown = set(data) - known
     if unknown:
         msg = f"unknown configuration section(s): {sorted(unknown)}"
@@ -319,4 +364,66 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
             transforms=_transforms(spec.get("transforms", {}), f"{where}.transforms"),
             enums=_str_dict(spec.get("enums", {}), f"{where}.enums"),
         )
+    config.kafka = _kafka_settings(data.get("kafka", {}))
     return config
+
+
+def _kafka_settings(value: Any) -> KafkaSettings:
+    """Validate the ``[kafka]`` table."""
+    if not isinstance(value, dict):
+        msg = "kafka must be a table"
+        raise ConfigError(msg)
+    allowed = {"bootstrap_servers", "topic", "topics", "skip", "key", "client"}
+    if set(value) - allowed:
+        msg = f"unknown kafka option(s): {sorted(set(value) - allowed)}"
+        raise ConfigError(msg)
+    settings = KafkaSettings(
+        bootstrap_servers=str(value.get("bootstrap_servers", "")),
+        topic=str(value.get("topic", DEFAULT_TOPIC)),
+        topics=_str_dict(value.get("topics", {}), "kafka.topics"),
+        skip=_str_set(value.get("skip", []), "kafka.skip"),
+        key=str(value.get("key", "system_id")),
+        # Client values may be numbers or booleans in TOML; the client
+        # library wants strings, so normalize once here.
+        client=_client_settings(value.get("client", {})),
+    )
+    _check_topic_template(settings.topic)
+    if settings.key not in KAFKA_KEYS:
+        msg = f"kafka.key must be one of {sorted(KAFKA_KEYS)}, not {settings.key!r}"
+        raise ConfigError(msg)
+    return settings
+
+
+def _str_set(value: Any, where: str) -> frozenset[str]:
+    """Validate a list of strings."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        msg = f"{where} must be a list of strings"
+        raise ConfigError(msg)
+    return frozenset(value)
+
+
+def _client_settings(value: Any) -> dict[str, str]:
+    """Validate ``[kafka.client]``: a flat table of scalars, as strings."""
+    if not isinstance(value, dict) or not all(isinstance(v, str | int | float | bool) for v in value.values()):
+        msg = "kafka.client must be a table of strings, numbers or booleans"
+        raise ConfigError(msg)
+    return {key: (str(v).lower() if isinstance(v, bool) else str(v)) for key, v in value.items()}
+
+
+def _check_topic_template(template: str) -> None:
+    """Reject templates with unknown placeholders or bad braces at load time.
+
+    Failing here, rather than on the first message, means a typo such as
+    ``uci.{mesage}`` is reported before anything is published.
+    """
+    import string  # noqa: PLC0415 - only needed for this check
+
+    try:
+        names = {name for _, name, _, _ in string.Formatter().parse(template) if name is not None}
+    except ValueError as exc:
+        msg = f"kafka.topic {template!r}: {exc}"
+        raise ConfigError(msg) from exc
+    unknown = names - TOPIC_PLACEHOLDERS
+    if unknown:
+        msg = f"kafka.topic {template!r}: unknown placeholder(s) {sorted(unknown)}; use {sorted(TOPIC_PLACEHOLDERS)}"
+        raise ConfigError(msg)
