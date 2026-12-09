@@ -414,6 +414,7 @@ class Converter:
             epoch_unit=self._config.conversion.epoch_unit,
             scale=transform.scale,
             offset=transform.offset,
+            wrap=transform.wrap,
             enum_aliases=enums or None,
         )
 

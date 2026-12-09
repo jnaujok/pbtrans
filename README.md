@@ -128,9 +128,11 @@ uci = "CommTerminalActivity"       # UCI message to produce
 [messages.LinkMeasurements.fields]
 "MessageData/Activity/LinkStatistics/TxLatency" = "tx_latency_seconds"
 
-# Numeric transforms: value * scale + offset
+# Numeric transforms: value * scale + offset, then optionally wrap into
+# [low, high). wrap takes [low, high] or "pi" (-pi..pi), "2pi", "180", "360".
 [messages.PositionReportDetailed.transforms]
 "MessageData/PositionReportData/Kinematics/Position/AbsolutePoint/Latitude" = { scale = 0.017453292519943295 }
+"MessageData/PositionReportData/Kinematics/Orientation/Yaw" = { wrap = "pi" }
 
 [aliases]           # XSD element name -> protobuf field name, everywhere
 [enums]             # protobuf enum value -> XSD value, everywhere

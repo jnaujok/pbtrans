@@ -15,6 +15,7 @@ from pbtrans.values import (
     format_datetime,
     format_duration,
     format_value,
+    wrap_value,
 )
 
 
@@ -247,6 +248,14 @@ class TestTransformsAndDispatch:
         assert fmt(180, "double", scale=math.pi / 180) == repr(math.pi)
         assert fmt(10, "double", offset=-273.15) == repr(10 - 273.15)
 
+    def test_wrap_runs_after_scale(self) -> None:
+        # -370 degrees -> radians -> folded into [-pi, pi) is -10 degrees.
+        value = float(fmt(-370, "double", scale=math.pi / 180, wrap=(-math.pi, math.pi)))
+        assert value == pytest.approx(math.radians(-10))
+
+    def test_wrap_alone_is_a_transform(self) -> None:
+        assert fmt(370, "double", wrap=(0.0, 360.0)) == "10.0"
+
     def test_transform_skips_bools_and_strings(self) -> None:
         assert fmt(True, "boolean", scale=2.0) == "true"
         assert fmt("5", "string", scale=2.0) == "5"
@@ -257,3 +266,31 @@ class TestTransformsAndDispatch:
 
     def test_default_options(self) -> None:
         assert format_value(1, SimpleTypeInfo("int")) == "1"
+
+
+class TestWrapValue:
+    @pytest.mark.parametrize(
+        ("value", "low", "high", "expected"),
+        [
+            (-7.0, -math.pi, math.pi, -7.0 + 2 * math.pi),
+            (0.5, -math.pi, math.pi, 0.5),
+            (math.pi, -math.pi, math.pi, -math.pi),  # half-open: high folds to low
+            (-math.pi, -math.pi, math.pi, -math.pi),
+            (725.0, 0.0, 360.0, 5.0),
+            (-10.0, 0.0, 360.0, 350.0),
+            (-190.0, -180.0, 180.0, 170.0),
+        ],
+    )
+    def test_folds_into_range(self, value: float, low: float, high: float, expected: float) -> None:
+        assert wrap_value(value, low, high) == pytest.approx(expected)
+
+    @pytest.mark.parametrize("value", [math.inf, -math.inf])
+    def test_infinities_pass_through(self, value: float) -> None:
+        assert wrap_value(value, 0.0, 1.0) == value
+
+    def test_nan_passes_through(self) -> None:
+        assert math.isnan(wrap_value(math.nan, 0.0, 1.0))
+
+    def test_rounding_never_returns_high(self) -> None:
+        # A value a hair below `low` can round to exactly `high`.
+        assert wrap_value(-1e-17, 0.0, 1.0) == 0.0
