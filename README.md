@@ -35,7 +35,7 @@ Adding a message is a config entry. See [Mapping config](#mapping-config).
 ```bash
 git clone https://github.com/jnaujok/pbtrans.git
 cd pbtrans
-poetry install                     # extras: validate (full XSD validation), kafka (publishing)
+poetry install                     # extras: validate (full XSD validation), kafka, tui
 ```
 
 Get the UCI schema (the two XSD files are enough):
@@ -93,7 +93,7 @@ pbtrans convert -p SCHEMA [-p SCHEMA...] [-I DIR] [--xsd XSD] [-c CONFIG]
                 [--strict] [--salvage] [--validate] [--kafka]
                 [--bootstrap-servers HOST:PORT] INPUT [INPUT...]
 pbtrans convert ... --server DIR [--pattern GLOB] [--poll-interval SEC]
-                [--settle SEC] [--keep] [-o OUTDIR]
+                [--settle SEC] [--keep] [--tui] [-o OUTDIR]
 pbtrans list-messages -p SCHEMA [-I DIR]
 pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
 ```
@@ -122,6 +122,25 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
   them in place.
 * Output goes to stdout, or to one file per message in `-o OUTDIR`. If the output
   can't be written, the file stays in the folder and is retried.
+
+### Terminal interface
+
+Add `--tui` to server mode to watch it work on one screen. Install it first with
+`poetry install --extras tui`.
+
+```bash
+poetry run pbtrans convert -p feed.proto -c pbtrans.toml --server /data/incoming --kafka --tui
+```
+
+* **Status bar:** the folder being watched, where output goes, and running totals.
+* **Activity tab:** every handled file with its messages and where each went (a topic,
+  "not published", or the output folder), plus a log panel for warnings and errors.
+* **Totals tab:** a count per UCI message type.
+* **Keys:** `p` pauses and resumes scanning (files wait in the folder), `c` clears the
+  log, `q` quits.
+
+The interface owns the terminal, so it needs `-o DIR` and/or `--kafka` as somewhere
+to send output.
 
 ### Publishing to Kafka
 

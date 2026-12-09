@@ -1,0 +1,242 @@
+"""A Textual terminal interface for server mode.
+
+``pbtrans convert --server DIR --tui`` runs the same :class:`FolderServer` as
+plain server mode, but shows what it is doing on one screen:
+
+* a status bar: the watched folder, where output goes, and running totals,
+* a table of recently handled files, newest last, with the messages each
+  produced and where they went,
+* a table of totals per UCI message type,
+* a log panel with warnings and errors.
+
+How the pieces talk:
+
+* The server runs in a worker thread, so a slow conversion or a Kafka flush
+  never freezes the screen.
+* The server reports each file through its *listener* hook
+  (:class:`pbtrans.server.ServerEvent`). The listener runs on the worker
+  thread, so it hands the event to the UI thread with
+  ``App.call_from_thread``; widgets are only touched on the UI thread.
+* Python ``logging`` records are routed into the log panel the same way.
+
+Textual is an optional extra (``poetry install --extras tui``) and is imported
+only when this module is.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import ClassVar
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding, BindingType
+from textual.widgets import DataTable, Footer, Header, RichLog, Static, TabbedContent, TabPane
+
+from .converter import ConversionResult
+from .server import FolderServer, ServerEvent
+
+__all__ = ["Destination", "ServerApp", "Totals"]
+
+#: Says where one result went (a topic, a file, "skipped"); shown per file.
+Destination = Callable[[ConversionResult], str]
+
+#: Rows kept in the recent-files table; older rows are dropped.
+MAX_ROWS = 500
+
+#: Colours for the status column, by event kind.
+_KIND_STYLE = {"converted": "green", "failed": "bold red", "retry": "yellow"}
+
+
+@dataclass
+class Totals:
+    """Running counts shown in the status bar and the totals table.
+
+    Kept separate from the widgets so the arithmetic is testable on its own.
+    """
+
+    converted: int = 0
+    failed: int = 0
+    retries: int = 0
+    warnings: int = 0
+    per_message: dict[str, int] = field(default_factory=dict)
+
+    def add(self, event: ServerEvent) -> None:
+        """Count one server event."""
+        match event.kind:
+            case "converted":
+                self.converted += 1
+                for result in event.results:
+                    self.per_message[result.uci_name] = self.per_message.get(result.uci_name, 0) + 1
+                    self.warnings += len(result.warnings)
+            case "failed":
+                self.failed += 1
+            case "retry":
+                self.retries += 1
+
+    def summary(self) -> str:
+        """One line for the status bar."""
+        return f"{self.converted} converted · {self.failed} failed · {self.retries} retries · {self.warnings} warnings"
+
+
+class _PanelLogHandler(logging.Handler):
+    """Send log records to the app's log panel from any thread."""
+
+    def __init__(self, app: ServerApp) -> None:
+        super().__init__(logging.INFO)
+        self._app = app
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record)
+            style = "red" if record.levelno >= logging.ERROR else "yellow" if record.levelno >= logging.WARNING else ""
+            self._app.call_on_ui(self._app.write_log, Text(line, style=style))
+        except Exception:  # a broken display must never break logging
+            self.handleError(record)
+
+
+class ServerApp(App[None]):
+    """Run a :class:`FolderServer` and show its activity live.
+
+    Args:
+        server: The server to run. The app adds itself as a listener.
+        poll_interval: Seconds between folder scans.
+        destination: Describes where a result went, for the table. ``None``
+            shows nothing in that column.
+        output: One line naming where output goes (for the status bar).
+    """
+
+    TITLE = "pbtrans"
+    SUB_TITLE = "server mode"
+    CSS = """
+    #status { height: 1; padding: 0 1; background: $boost; }
+    #recent { height: 2fr; }
+    #log { height: 1fr; border-top: solid $primary; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("q", "quit", "Quit"),
+        Binding("p", "toggle_pause", "Pause/resume"),
+        Binding("c", "clear_log", "Clear log"),
+    ]
+
+    def __init__(
+        self,
+        server: FolderServer,
+        *,
+        poll_interval: float = 0.5,
+        destination: Destination | None = None,
+        output: str = "",
+    ) -> None:
+        super().__init__()
+        self.server = server
+        self.poll_interval = poll_interval
+        self.destination = destination
+        self.output = output
+        self.totals = Totals()
+        self.paused = False
+        self.stop_event = threading.Event()
+        self._log_handler = _PanelLogHandler(self)
+        server.listeners.append(self._on_server_event)
+
+    # ------------------------------------------------------------ layout
+
+    def compose(self) -> ComposeResult:
+        """Build the screen."""
+        yield Header()
+        yield Static(id="status")
+        with TabbedContent(initial="activity"):
+            with TabPane("Activity", id="activity"):
+                yield DataTable(id="recent", cursor_type="row", zebra_stripes=True)
+                yield RichLog(id="log", markup=False, wrap=True, max_lines=2000)
+            with TabPane("Totals", id="totals-tab"):
+                yield DataTable(id="totals", cursor_type="row")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        """Set up tables, attach logging and start the server thread."""
+        self.query_one("#recent", DataTable).add_columns("Time", "File", "Status", "Messages", "Sent to")
+        self.query_one("#totals", DataTable).add_columns("UCI message", "Count")
+        logging.getLogger("pbtrans").addHandler(self._log_handler)
+        self._refresh_status()
+        self.run_worker(self._serve, thread=True, exclusive=True, name="server")
+
+    def on_unmount(self) -> None:
+        """Stop the server thread and detach logging."""
+        self.stop_event.set()
+        logging.getLogger("pbtrans").removeHandler(self._log_handler)
+
+    # ---------------------------------------------------------- server
+
+    def _serve(self) -> None:
+        """Worker thread: scan until the app stops; skip scans while paused."""
+        while not self.stop_event.is_set():
+            if not self.paused:
+                self.server.scan_once()
+            self.stop_event.wait(self.poll_interval)
+
+    def _on_server_event(self, event: ServerEvent) -> None:
+        """Listener, called on the server thread."""
+        self.call_on_ui(self.record_event, event)
+
+    def call_on_ui(self, callback: Callable[..., object], *args: object) -> None:
+        """Run ``callback`` on the UI thread, from whichever thread we are on."""
+        if threading.get_ident() == self._thread_id:
+            callback(*args)
+        else:
+            self.call_from_thread(callback, *args)
+
+    # ------------------------------------------------------ UI updates
+
+    def record_event(self, event: ServerEvent) -> None:
+        """Show one handled file. Runs on the UI thread."""
+        self.totals.add(event)
+        names = ", ".join(r.uci_name for r in event.results) or "-"
+        if self.destination is not None and event.kind == "converted":
+            sent = ", ".join(dict.fromkeys(self.destination(r) for r in event.results)) or "-"
+        else:
+            sent = event.error or "-"
+        table = self.query_one("#recent", DataTable)
+        status = Text(event.kind, style=_KIND_STYLE.get(event.kind, ""))
+        table.add_row(datetime.now().strftime("%H:%M:%S"), event.path.name, status, names, sent)
+        # Newest last, like a log; keep the table bounded and the newest row in view.
+        while table.row_count > MAX_ROWS:
+            table.remove_row(table.ordered_rows[0].key)
+        table.scroll_end(animate=False)
+        if event.kind != "converted":
+            self.write_log(Text(f"{event.path.name}: {event.kind}: {event.error}", style=_KIND_STYLE[event.kind]))
+        self._refresh_totals()
+        self._refresh_status()
+
+    def write_log(self, line: Text) -> None:
+        """Append a line to the log panel. Runs on the UI thread."""
+        self.query_one("#log", RichLog).write(line)
+
+    def _refresh_totals(self) -> None:
+        table = self.query_one("#totals", DataTable)
+        table.clear()
+        for name, count in sorted(self.totals.per_message.items()):
+            table.add_row(name, count)
+
+    def _refresh_status(self) -> None:
+        state = "PAUSED" if self.paused else "watching"
+        parts = [f"{state} {self.server.watch_dir} ({self.server.pattern})"]
+        if self.output:
+            parts.append(self.output)
+        parts.append(self.totals.summary())
+        self.query_one("#status", Static).update(" │ ".join(parts))
+
+    # --------------------------------------------------------- actions
+
+    def action_toggle_pause(self) -> None:
+        """Stop or resume scanning (files keep arriving and wait)."""
+        self.paused = not self.paused
+        self._refresh_status()
+
+    def action_clear_log(self) -> None:
+        """Empty the log panel."""
+        self.query_one("#log", RichLog).clear()

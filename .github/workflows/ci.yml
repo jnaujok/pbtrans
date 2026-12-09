@@ -28,7 +28,7 @@ jobs:
         run: pipx install poetry
 
       - name: Install dependencies
-        run: poetry install --extras validate --extras kafka --no-interaction
+        run: poetry install --extras validate --extras kafka --extras tui --no-interaction
 
       - name: Lint (ruff)
         run: |

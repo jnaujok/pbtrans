@@ -1,0 +1,168 @@
+"""Tests for pbtrans.tui, using Textual's headless test pilot."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from protobuf import Registry
+
+pytest.importorskip("textual")
+
+from textual.widgets import DataTable, RichLog, Static
+
+from pbtrans import tui
+from pbtrans.converter import ConversionResult
+from pbtrans.pipeline import Pipeline
+from pbtrans.server import FolderServer, ServerEvent
+from pbtrans.tui import ServerApp, Totals
+from pbtrans.xsd_index import SchemaIndex
+
+from .conftest import make_config
+
+NAME = "m-PROTOBUF-1.txtpb"
+
+
+@pytest.fixture
+def server(registry: Registry, mini_index: SchemaIndex, tmp_path: Path) -> FolderServer:
+    return FolderServer(Pipeline(registry, mini_index, make_config()), tmp_path, settle=0.0)
+
+
+def result(name: str = "PositionReport", warnings: int = 0) -> ConversionResult:
+    import xml.etree.ElementTree as ET
+
+    return ConversionResult(
+        uci_name=name, proto_name=name, element=ET.Element(name), namespace="", warnings=["w"] * warnings
+    )
+
+
+def run(app: ServerApp, scenario: Callable[..., object]) -> None:
+    """Run an async scenario against the app in a headless terminal."""
+
+    async def main() -> None:
+        async with app.run_test(size=(120, 40)) as pilot:
+            await scenario(pilot)
+
+    asyncio.run(main())
+
+
+async def wait_for(pilot: object, condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met")
+        await pilot.pause(0.05)  # type: ignore[attr-defined]
+
+
+def log_text(app: ServerApp) -> str:
+    return "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+
+
+class TestTotals:
+    def test_counts(self, tmp_path: Path) -> None:
+        totals = Totals()
+        totals.add(ServerEvent("converted", tmp_path, [result(warnings=2), result("Other")]))
+        totals.add(ServerEvent("converted", tmp_path, [result()]))
+        totals.add(ServerEvent("failed", tmp_path, error="bad"))
+        totals.add(ServerEvent("retry", tmp_path, [result()], "down"))
+        assert totals.per_message == {"PositionReport": 2, "Other": 1}
+        assert totals.summary() == "2 converted · 1 failed · 1 retries · 2 warnings"
+
+
+class TestServerApp:
+    def test_converts_dropped_file(self, server: FolderServer, tmp_path: Path, data_dir: Path) -> None:
+        app = ServerApp(server, poll_interval=0.01, destination=lambda r: f"topic:{r.uci_name}", output="→ Kafka")
+
+        async def scenario(pilot: object) -> None:
+            path = tmp_path / NAME
+            path.write_text((data_dir / "position.txtpb").read_text())
+            os.utime(path, (1, 1))
+            table = app.query_one("#recent", DataTable)
+            await wait_for(pilot, lambda: table.row_count == 1)
+            row = table.get_row_at(0)
+            assert row[1] == NAME
+            assert str(row[2]) == "converted"
+            assert row[3] == "PositionReport"
+            assert row[4] == "topic:PositionReport"
+            assert app.query_one("#totals", DataTable).get_row_at(0) == ["PositionReport", 1]
+            status = str(app.query_one("#status", Static).render())
+            assert "→ Kafka" in status
+            assert "1 converted" in status
+
+        run(app, scenario)
+        assert app.stop_event.is_set()
+
+    def test_failures_and_retries_are_logged(self, server: FolderServer, tmp_path: Path) -> None:
+        app = ServerApp(server, poll_interval=60)
+
+        async def scenario(pilot: object) -> None:
+            app.record_event(ServerEvent("failed", tmp_path / "a", error="cannot decode"))
+            app.record_event(ServerEvent("retry", tmp_path / "b", [result()], "broker down"))
+            await pilot.pause()  # type: ignore[attr-defined]
+            rows = [app.query_one("#recent", DataTable).get_row_at(i) for i in range(2)]
+            assert [r[4] for r in rows] == ["cannot decode", "broker down"]
+            text = log_text(app)
+            assert "a: failed: cannot decode" in text
+            assert "b: retry: broker down" in text
+
+        run(app, scenario)
+
+    def test_pause_and_clear(self, server: FolderServer) -> None:
+        app = ServerApp(server, poll_interval=0.01)
+
+        async def scenario(pilot: object) -> None:
+            await pilot.press("p")  # type: ignore[attr-defined]
+            assert app.paused
+            assert str(app.query_one("#status", Static).render()).startswith("PAUSED")
+            logging.getLogger("pbtrans.test").warning("something odd")
+            await wait_for(pilot, lambda: "something odd" in log_text(app))
+            await pilot.press("c")  # type: ignore[attr-defined]
+            await pilot.pause()  # type: ignore[attr-defined]
+            assert log_text(app) == ""
+            await pilot.press("p")  # type: ignore[attr-defined]
+            assert not app.paused
+
+        run(app, scenario)
+
+    def test_paused_server_does_not_scan(self, server: FolderServer, tmp_path: Path, data_dir: Path) -> None:
+        app = ServerApp(server, poll_interval=0.01)
+        app.paused = True
+
+        async def scenario(pilot: object) -> None:
+            path = tmp_path / NAME
+            path.write_text((data_dir / "position.txtpb").read_text())
+            os.utime(path, (1, 1))
+            await pilot.pause(0.3)  # type: ignore[attr-defined]
+            assert app.query_one("#recent", DataTable).row_count == 0
+
+        run(app, scenario)
+
+    def test_table_is_bounded(self, server: FolderServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(tui, "MAX_ROWS", 3)
+        app = ServerApp(server, poll_interval=60)
+
+        async def scenario(pilot: object) -> None:
+            for index in range(5):
+                app.record_event(ServerEvent("converted", tmp_path / f"f{index}", [result()]))
+            await pilot.pause()  # type: ignore[attr-defined]
+            table = app.query_one("#recent", DataTable)
+            assert [table.get_row_at(i)[1] for i in range(table.row_count)] == ["f2", "f3", "f4"]
+
+        run(app, scenario)
+
+    def test_log_handler_survives_errors(self, server: FolderServer, monkeypatch: pytest.MonkeyPatch) -> None:
+        app = ServerApp(server, poll_interval=60)
+        handled: list[logging.LogRecord] = []
+        monkeypatch.setattr(app._log_handler, "handleError", handled.append)
+
+        def boom(*args: object) -> None:
+            raise RuntimeError
+
+        monkeypatch.setattr(app, "call_on_ui", boom)
+        app._log_handler.emit(logging.LogRecord("pbtrans", logging.ERROR, "", 0, "x", None, None))
+        assert len(handled) == 1
