@@ -462,13 +462,16 @@ class TestTui:
         from pbtrans.converter import ConversionResult
         from pbtrans.tui import ServerApp
 
-        config_file.write_text(config_file.read_text() + '\n[kafka]\nskip = ["Skipped"]\n')
+        config_file.write_text(
+            config_file.read_text() + '\n[kafka]\nskip = ["Skipped"]\n\n[[links]]\nmessage = "M"\nkey = "k"\n'
+        )
         seen: dict[str, object] = {}
 
         def fake_run(self: ServerApp) -> None:
             import xml.etree.ElementTree as ET
 
             seen["output"] = self.output
+            seen["links"] = self.links is not None
             assert self.destination is not None
             make = lambda name: ConversionResult(name, name, ET.Element(name), "")  # noqa: E731
             seen["dest"] = [self.destination(make("PositionReport")), self.destination(make("Skipped"))]
@@ -479,6 +482,7 @@ class TestTui:
         assert code == EXIT_OK, err
         assert seen["output"] == f"→ Kafka and files in {outbox}"
         assert seen["dest"] == ["PositionReport", "not published"]
+        assert seen["links"] is True
         assert "stopped: 0 converted, 0 failed" in err
 
     def test_files_only_destination(

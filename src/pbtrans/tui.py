@@ -7,7 +7,10 @@ plain server mode, but shows what it is doing on one screen:
 * a table of recently handled files, newest last, with the messages each
   produced and where they went,
 * a table of totals per UCI message type,
-* a log panel with warnings and errors.
+* a log panel with warnings and errors,
+* when ``[[links]]`` is configured, a live table with one row per
+  communication link (see :mod:`pbtrans.links`), refreshed as messages
+  arrive, with the age of each link's last report.
 
 How the pieces talk:
 
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,6 +42,7 @@ from textual.binding import Binding, BindingType
 from textual.widgets import DataTable, Footer, Header, RichLog, Static, TabbedContent, TabPane
 
 from .converter import ConversionResult
+from .links import LinkTracker
 from .server import FolderServer, ServerEvent
 
 __all__ = ["Destination", "ServerApp", "Totals"]
@@ -47,6 +52,10 @@ Destination = Callable[[ConversionResult], str]
 
 #: Rows kept in the recent-files table; older rows are dropped.
 MAX_ROWS = 500
+
+#: A link whose last report is older than these many seconds is shown as
+#: stale (yellow), then lost (red).
+STALE_AFTER, LOST_AFTER = 10.0, 60.0
 
 #: Colours for the status column, by event kind.
 _KIND_STYLE = {"converted": "green", "failed": "bold red", "retry": "yellow"}
@@ -109,6 +118,8 @@ class ServerApp(App[None]):
         destination: Describes where a result went, for the table. ``None``
             shows nothing in that column.
         output: One line naming where output goes (for the status bar).
+        links: Tracks links for the Links tab; ``None`` hides the tab.
+        clock: Time source for link ages; replaced in tests.
     """
 
     TITLE = "pbtrans"
@@ -131,12 +142,16 @@ class ServerApp(App[None]):
         poll_interval: float = 0.5,
         destination: Destination | None = None,
         output: str = "",
+        links: LinkTracker | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__()
         self.server = server
         self.poll_interval = poll_interval
         self.destination = destination
         self.output = output
+        self.links = links
+        self.clock = clock
         self.totals = Totals()
         self.paused = False
         self.stop_event = threading.Event()
@@ -153,6 +168,9 @@ class ServerApp(App[None]):
             with TabPane("Activity", id="activity"):
                 yield DataTable(id="recent", cursor_type="row", zebra_stripes=True)
                 yield RichLog(id="log", markup=False, wrap=True, max_lines=2000)
+            if self.links is not None:
+                with TabPane("Links", id="links-tab"):
+                    yield DataTable(id="links", cursor_type="row", zebra_stripes=True)
             with TabPane("Totals", id="totals-tab"):
                 yield DataTable(id="totals", cursor_type="row")
         yield Footer()
@@ -161,6 +179,15 @@ class ServerApp(App[None]):
         """Set up tables, attach logging and start the server thread."""
         self.query_one("#recent", DataTable).add_columns("Time", "File", "Status", "Messages", "Sent to")
         self.query_one("#totals", DataTable).add_columns("UCI message", "Count")
+        if self.links is not None:
+            table = self.query_one("#links", DataTable)
+            table.add_column("Link", key="link")
+            for label in self.links.columns:
+                table.add_column(label, key=f"col:{label}")
+            table.add_column("From", key="from")
+            table.add_column("Reports", key="reports")
+            table.add_column("Age", key="age")
+            self.set_interval(1.0, self._refresh_link_ages)
         logging.getLogger("pbtrans").addHandler(self._log_handler)
         self._refresh_status()
         self.run_worker(self._serve, thread=True, exclusive=True, name="server")
@@ -207,10 +234,48 @@ class ServerApp(App[None]):
         while table.row_count > MAX_ROWS:
             table.remove_row(table.ordered_rows[0].key)
         table.scroll_end(animate=False)
+        if event.kind == "converted" and self.links is not None:
+            now = self.clock()
+            changed = {key for result in event.results for key in self.links.update(result, now)}
+            if changed:
+                self._refresh_links(changed)
         if event.kind != "converted":
             self.write_log(Text(f"{event.path.name}: {event.kind}: {event.error}", style=_KIND_STYLE[event.kind]))
         self._refresh_totals()
         self._refresh_status()
+
+    def _refresh_links(self, keys: set[str]) -> None:
+        """Add or update the rows for these links. Runs on the UI thread."""
+        assert self.links is not None
+        table = self.query_one("#links", DataTable)
+        columns = self.links.columns
+        now = self.clock()
+        for link in self.links.links():
+            if link.key not in keys:
+                continue
+            cells: list[str | Text] = [
+                link.key,
+                *(link.cells.get(label, "") for label in columns),
+                ", ".join(sorted(link.sources)),
+                str(link.updates),
+                _age_text(now - link.updated),
+            ]
+            if link.key in table.rows:
+                for column_key, value in zip(table.columns, cells, strict=True):
+                    table.update_cell(link.key, column_key, value, update_width=True)
+            else:
+                table.add_row(*cells, key=link.key)
+        table.sort("link")
+
+    def _refresh_link_ages(self) -> None:
+        """Timer: keep the Age column current so silent links show up."""
+        if self.links is None:  # pragma: no cover - the timer only runs with links
+            return
+        table = self.query_one("#links", DataTable)
+        now = self.clock()
+        for link in self.links.links():
+            if link.key in table.rows:
+                table.update_cell(link.key, "age", _age_text(now - link.updated), update_width=True)
 
     def write_log(self, line: Text) -> None:
         """Append a line to the log panel. Runs on the UI thread."""
@@ -240,3 +305,11 @@ class ServerApp(App[None]):
     def action_clear_log(self) -> None:
         """Empty the log panel."""
         self.query_one("#log", RichLog).clear()
+
+
+def _age_text(seconds: float) -> Text:
+    """Age of a link's last report, coloured by staleness."""
+    seconds = max(seconds, 0.0)
+    style = "red" if seconds >= LOST_AFTER else "yellow" if seconds >= STALE_AFTER else "green"
+    label = f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.0f} min"
+    return Text(label, style=style)

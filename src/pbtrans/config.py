@@ -41,6 +41,8 @@ __all__ = [
     "ConfigError",
     "Conversion",
     "KafkaSettings",
+    "LinkColumn",
+    "LinkSource",
     "MappingConfig",
     "MessageMapping",
     "Transform",
@@ -166,6 +168,43 @@ class KafkaSettings:
     client: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class LinkColumn:
+    """One column of the live link view.
+
+    Attributes:
+        path: Dotted protobuf field path, relative to one link item.
+        transform: Applied to numbers before display (e.g. radians to
+            degrees with ``scale`` and ``wrap``).
+        format: A :func:`format` spec for numbers, e.g. ``".2f"``.
+    """
+
+    path: str
+    transform: Transform = field(default_factory=Transform)
+    format: str = ".4g"
+
+
+@dataclass(slots=True)
+class LinkSource:
+    """Where the live link view finds links in one protobuf message.
+
+    Several sources can describe the same links (for example status and
+    measurement messages); rows are merged by ``key``.
+
+    Attributes:
+        message: Protobuf message name (full, short or any case).
+        items: Dotted path to the repeated field holding one entry per link.
+            Empty means the message itself is one link.
+        key: Dotted path, relative to an item, that identifies the link.
+        columns: Column label -> what to show.
+    """
+
+    message: str
+    items: str
+    key: str
+    columns: dict[str, LinkColumn] = field(default_factory=dict)
+
+
 @dataclass(slots=True)
 class MappingConfig:
     """The complete, merged configuration.
@@ -180,6 +219,7 @@ class MappingConfig:
         enums: Protobuf enum value -> XSD value, applied everywhere.
         conversion: Global options.
         kafka: Publishing options (``[kafka]``).
+        links: Sources for the live link view (``[[links]]``).
     """
 
     envelope_message: str = ""
@@ -190,6 +230,7 @@ class MappingConfig:
     enums: dict[str, str] = field(default_factory=dict)
     conversion: Conversion = field(default_factory=Conversion)
     kafka: KafkaSettings = field(default_factory=KafkaSettings)
+    links: list[LinkSource] = field(default_factory=list)
 
     def mapping_for(self, proto_name: str) -> MessageMapping | None:
         """Find the mapping for a protobuf message (full or short name, any case).
@@ -323,7 +364,7 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
     Raises:
         ConfigError: On unknown sections or wrongly typed values.
     """
-    known = {"envelope", "messages", "aliases", "defaults", "enums", "conversion", "kafka"}
+    known = {"envelope", "messages", "aliases", "defaults", "enums", "conversion", "kafka", "links"}
     unknown = set(data) - known
     if unknown:
         msg = f"unknown configuration section(s): {sorted(unknown)}"
@@ -365,7 +406,60 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
             enums=_str_dict(spec.get("enums", {}), f"{where}.enums"),
         )
     config.kafka = _kafka_settings(data.get("kafka", {}))
+    config.links = _link_sources(data.get("links", []))
     return config
+
+
+def _link_sources(value: Any) -> list[LinkSource]:
+    """Validate ``[[links]]``: a list of link source tables."""
+    if not isinstance(value, list):
+        msg = "links must be an array of tables ([[links]])"
+        raise ConfigError(msg)
+    sources: list[LinkSource] = []
+    for index, spec in enumerate(value):
+        where = f"links[{index}]"
+        if not isinstance(spec, dict) or "message" not in spec or "key" not in spec:
+            msg = f"{where} must be a table with 'message' and 'key'"
+            raise ConfigError(msg)
+        unknown = set(spec) - {"message", "items", "key", "columns"}
+        if unknown:
+            msg = f"{where}: unknown option(s) {sorted(unknown)}"
+            raise ConfigError(msg)
+        columns = spec.get("columns", {})
+        if not isinstance(columns, dict):
+            msg = f"{where}.columns must be a table"
+            raise ConfigError(msg)
+        sources.append(
+            LinkSource(
+                message=str(spec["message"]),
+                items=str(spec.get("items", "")),
+                key=str(spec["key"]),
+                columns={label: _link_column(col, f"{where}.columns.{label}") for label, col in columns.items()},
+            )
+        )
+    return sources
+
+
+def _link_column(value: Any, where: str) -> LinkColumn:
+    """A column is a field path, or a table with ``path`` plus transform/format options."""
+    if isinstance(value, str):
+        return LinkColumn(value)
+    if not isinstance(value, dict) or "path" not in value:
+        msg = f"{where} must be a field path or a table with 'path'"
+        raise ConfigError(msg)
+    unknown = set(value) - {"path", "scale", "offset", "wrap", "format"}
+    if unknown:
+        msg = f"{where}: unknown option(s) {sorted(unknown)}"
+        raise ConfigError(msg)
+    numeric = {k: v for k, v in value.items() if k in {"scale", "offset", "wrap"}}
+    transform = _transforms({"t": numeric}, where)["t"] if numeric else Transform()
+    fmt = str(value.get("format", ".4g"))
+    try:
+        format(1.5, fmt)
+    except ValueError as exc:
+        msg = f"{where}.format {fmt!r}: {exc}"
+        raise ConfigError(msg) from exc
+    return LinkColumn(str(value["path"]), transform, fmt)
 
 
 def _kafka_settings(value: Any) -> KafkaSettings:

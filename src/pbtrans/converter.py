@@ -77,6 +77,9 @@ class ConversionResult:
             that could not be converted or were dropped).
         unmapped: Protobuf fields the sender set that did not end up in the
             XML. Usually a sign that a ``fields`` override is needed.
+        source: The decoded payload the XML was built from. Kept so consumers
+            such as the live link view can read fields that have no place in
+            the UCI schema.
     """
 
     uci_name: str
@@ -85,6 +88,7 @@ class ConversionResult:
     namespace: str
     warnings: list[str] = field(default_factory=list)
     unmapped: list[str] = field(default_factory=list)
+    source: ProtoNode | None = None
 
     def to_xml(self, *, pretty: bool = True) -> str:
         """Serialize to an XML document string with the UCI default namespace."""
@@ -193,6 +197,7 @@ class Converter:
             namespace=self._ns,
             warnings=state.warnings,
             unmapped=_unmapped_fields(payload, state.consumed, payload.short_name),
+            source=payload,
         )
         if self._config.conversion.strict and result.warnings:
             msg = f"{payload.type_name} -> {uci_name} failed in strict mode"
