@@ -60,7 +60,8 @@ async def wait_for(pilot: object, condition: Callable[[], bool], timeout: float 
 
 
 def log_text(app: ServerApp) -> str:
-    return "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+    """The log panel's text, with wrapped lines joined back up (long paths wrap)."""
+    return " ".join(" ".join(line.text for line in app.query_one("#log", RichLog).lines).split())
 
 
 class TestTotals:
