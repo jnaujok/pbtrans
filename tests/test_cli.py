@@ -120,6 +120,15 @@ class TestConvert:
         assert code == EXIT_OK
         assert sorted(p.name for p in out_dir.iterdir()) == ["position_1_PositionReport.xml"]
 
+    def test_existing_output_directory(self, base_args: list[str], data_dir: Path, tmp_path: Path) -> None:
+        out_dir = tmp_path / "already here"
+        out_dir.mkdir()
+        (out_dir / "unrelated.txt").write_text("keep me")
+        for _ in range(2):  # a second run overwrites its own output
+            code, _, err = run(*base_args, "-o", str(out_dir), str(data_dir / "position.txtpb"))
+            assert code == EXIT_OK, err
+        assert sorted(p.name for p in out_dir.iterdir()) == ["position_1_PositionReport.xml", "unrelated.txt"]
+
     def test_warnings_exit_code_and_notes(self, base_args: list[str], tmp_path: Path) -> None:
         payload = tmp_path / "p.txtpb"
         payload.write_text('position_report { position_report_data { system_id: "00" } }')
