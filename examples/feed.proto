@@ -1,0 +1,232 @@
+// Schema for the live test feed's protobuf envelope and payloads.
+//
+// Reconstructed from feed samples and the test documents. Field numbers:
+//   From the test documents: the Envelope payload numbers.
+//   From binary samples: everything under SubsystemStatus.MessageData and
+//     the common SecurityInformation / MessageHeader / Id types.
+//   Guessed (sequential): the PositionReportDetailed and LinkMeasurements
+//     bodies. Text format doesn't depend on numbers, so these only matter
+//     for binary files.
+//
+// Enums, timestamps and durations are strings on the wire (an enum's
+// value name, RFC 3339 timestamps, ISO 8601 durations such as "PT0.5S").
+// pbtrans maps them onto the UCI enumerations and DateTimeType/duration
+// by name.
+syntax = "proto3";
+
+// ---------------------------------------------------------------- envelope
+
+message Envelope {
+  // Numbers from the test documents.
+  // Types not yet seen in samples are left as comments until we have them:
+  //   1 PositionReport, 4 ServiceStatus, 5 Entity,
+  //   6 OperationLocationOfInterest
+  oneof payload {
+    PositionReportDetailed position_report_detailed = 2;
+    SubsystemStatus subsystem_status = 3;      // also confirmed on the wire
+    LinkMeasurements link_measurements = 7;    // doc calls it LinkMeasurementMessageData
+  }
+  reserved 1, 4, 5, 6;
+}
+
+// ------------------------------------------------------------ common types
+
+message Id {                       // UCI ID_Type / SystemID_Type
+  string uuid = 1;                 // hex digits, no dashes
+  string descriptive_label = 2;
+}
+
+message SecurityInformation {
+  message OwnerProducer {
+    string government_identifier = 1;  // UCI country code
+  }
+  string classification = 1;           // UCI classification code
+  OwnerProducer owner_producer = 2;
+}
+
+message MessageHeader {
+  Id system_id = 1;
+  string timestamp = 2;            // RFC 3339, Z
+  string schema_version = 3;
+  string mode = 4;                 // UCI MessageModeEnum value name
+}
+
+// ------------------------------------------------- PositionReportDetailed
+
+message PositionReportDetailed {
+  message MessageData {
+    message PositionReportData {
+      message PositionSource {
+        Id system_id = 1;
+      }
+      message Kinematics {
+        message Position {
+          message AbsolutePoint {
+            double latitude = 1;
+            double longitude = 2;
+            double altitude = 3;
+            string altitude_reference = 4;
+            string timestamp = 5;
+          }
+          AbsolutePoint absolute_point = 1;
+        }
+        message Velocity {
+          double north_speed = 1;
+          double east_speed = 2;
+          double down_speed = 3;
+        }
+        message Acceleration {
+          double north_acceleration = 1;
+          double east_acceleration = 2;
+          double down_acceleration = 3;
+        }
+        message Orientation {
+          double yaw = 1;
+          double pitch = 2;
+          double roll = 3;
+        }
+        message OrientationRate {
+          double yaw_rate = 1;
+          double pitch_rate = 2;
+          double roll_rate = 3;
+        }
+        message OrientationAcceleration {
+          double yaw_accel = 1;
+          double pitch_accel = 2;
+          double roll_accel = 3;
+        }
+        Position position = 1;
+        Velocity velocity = 2;
+        Acceleration acceleration = 3;
+        Orientation orientation = 4;
+        OrientationRate orientation_rate = 5;
+        OrientationAcceleration orientation_acceleration = 6;
+      }
+      PositionSource position_source = 1;
+      string navigation_solution_state = 2;
+      int64 figure_of_merit = 3;
+      Kinematics kinematics = 4;
+      // No kinematics error in the feed; pbtrans fills zeros (6.0a requires it).
+    }
+    PositionReportData position_report_data = 1;
+  }
+  SecurityInformation security_information = 1;
+  MessageHeader message_header = 2;
+  MessageData message_data = 3;
+}
+
+// ------------------------------------------------------- LinkMeasurements
+
+message LinkMeasurements {
+  message MessageData {
+    message NeighborMeasurement {
+      message Measurement {
+        message Time {
+          double time_of_flight = 1;
+          double time_of_flight_rate = 2;
+          double clock_offset = 3;
+          double time_skew_ratio = 4;
+        }
+        message Angle {            // RADIANS, azimuth unwrapped (pbtrans wraps it)
+          double azimuth = 1;
+          double elevation = 2;
+          double azimuth_rate = 3;
+          double elevation_rate = 4;
+        }
+        Time time = 1;
+        Angle angle = 2;
+      }
+      message Covariance {
+        // Upper triangles. Tof, Tofr, Co, Cor = time of flight, its rate,
+        // clock offset, its rate. Az, Azr, El, Elr likewise for angles.
+        message TimeCovariance {
+          double tof_tof = 1;
+          double tof_tofr = 2;
+          double tof_co = 3;
+          double tof_cor = 4;
+          double tofr_tofr = 5;
+          double tofr_co = 6;
+          double tofr_cor = 7;
+          double co_co = 8;
+          double co_cor = 9;
+          double cor_cor = 10;
+        }
+        message AngleCovariance {  // radians squared
+          double az_az = 1;
+          double az_azr = 2;
+          double az_el = 3;
+          double az_elr = 4;
+          double azr_azr = 5;
+          double azr_el = 6;
+          double azr_elr = 7;
+          double el_el = 8;
+          double el_elr = 9;
+          double elr_elr = 10;
+        }
+        TimeCovariance time_covariance = 1;
+        AngleCovariance angle_covariance = 2;
+      }
+      message Metrics {
+        int64 number_neighbor_timestamps = 1;
+        int64 number_ownship_timestamps = 2;
+        double average_snr = 3;
+      }
+      Id neighbor_id = 1;
+      Measurement measurement = 2;
+      Covariance covariance = 3;
+      Metrics metrics = 4;
+    }
+    Id ownship_id = 1;
+    string reference_timestamp = 2;
+    // Called "message" in the feed; pbtrans maps it to NeighborMeasurement.
+    repeated NeighborMeasurement message = 3;
+  }
+  SecurityInformation security_information = 1;
+  MessageHeader message_header = 2;
+  MessageData message_data = 3;
+}
+
+// -------------------------------------------------------- SubsystemStatus
+// Numbers taken from the binary samples (likely a different source).
+
+message SubsystemStatus {
+  message MessageData {
+    message About {
+      string model = 1;
+      // 2 never seen populated
+      string software_version = 3;
+    }
+    message ExtendedStatus {
+      message LinkStatus {
+        message PointingAngle {    // name guessed; DEGREES, binary-only
+          double azimuth = 1;
+          double elevation = 2;
+        }
+        Id neighbor_id = 1;
+        string reference_timestamp = 2;
+        float average_rssi = 3;
+        float average_snr = 4;
+        float average_segment_loss_rate = 5;
+        float average_packet_loss_rate = 6;
+        string latency = 7;        // ISO 8601 duration
+        int64 current_data_rate_transmit = 8;
+        int64 current_data_rate_receive = 9;
+        int64 maximum_data_rate_transmit = 10;
+        int64 maximum_data_rate_receive = 11;
+        int64 relative_link_quality_transmit = 12;
+        int64 relative_link_quality_receive = 13;
+        int64 resources = 14;
+        PointingAngle pointing_angle = 15;
+      }
+      repeated LinkStatus link_status = 1;
+    }
+    Id subsystem_id = 1;
+    string subsystem_state = 2;    // UCI SubsystemStateEnum value name
+    // 3-8 never seen populated
+    About about = 9;
+    ExtendedStatus extended_status = 10;
+  }
+  SecurityInformation security_information = 1;
+  MessageHeader message_header = 2;
+  MessageData message_data = 3;
+}

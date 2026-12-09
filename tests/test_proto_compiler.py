@@ -239,3 +239,16 @@ class TestCompileFiles:
         msg = message_from_text(envelope.type, 'labels { key: "k" value: "v" } link_measurements { activity_id: "x" }')
         again = envelope.type.from_binary(msg.to_binary())
         assert again == msg
+
+
+def test_feed_example_compiles() -> None:
+    """examples/feed.proto stays loadable, with the envelope numbers from the test documents."""
+    from pathlib import Path
+
+    from pbtrans.proto_loader import load_registry
+
+    registry = load_registry([Path(__file__).parent.parent / "examples" / "feed.proto"], [])
+    envelope = registry.message("Envelope")
+    assert envelope is not None
+    numbers = {f.name: f.number for f in envelope.fields}
+    assert numbers == {"position_report_detailed": 2, "subsystem_status": 3, "link_measurements": 7}

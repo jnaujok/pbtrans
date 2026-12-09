@@ -94,6 +94,10 @@ poetry run pbtrans convert \
   examples/position_report.txtpb
 ```
 
+`examples/feed.proto` is the schema of the live test feed (envelope plus the
+PositionReportDetailed, SubsystemStatus and LinkMeasurements payloads). Pass it with
+`-p examples/feed.proto` and a mapping config for that feed.
+
 Output (abridged):
 
 ```xml
