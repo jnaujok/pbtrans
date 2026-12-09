@@ -359,7 +359,7 @@ def _run_tui(server: FolderServer, args: argparse.Namespace, publisher: Publishe
     try:
         from .tui import ServerApp  # noqa: PLC0415 - optional dependency
     except ImportError as exc:
-        msg = "--tui needs Textual: poetry install --extras tui"
+        msg = "--tui needs Textual, which is not installed (reinstall pbtrans with its dependencies)"
         raise ValueError(msg) from exc
     from .publish import topic_for  # noqa: PLC0415
 

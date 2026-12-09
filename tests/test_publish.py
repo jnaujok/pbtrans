@@ -244,7 +244,7 @@ class TestMakeProducer:
             return real_import(name, *args, **kwargs)
 
         monkeypatch.setattr(builtins, "__import__", no_kafka)
-        with pytest.raises(KafkaUnavailableError, match="--extras kafka"):
+        with pytest.raises(KafkaUnavailableError, match="confluent-kafka, which is not installed"):
             make_producer(KafkaSettings())
 
     def test_real_library_builds_producer(self) -> None:

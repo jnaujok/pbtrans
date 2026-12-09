@@ -9,9 +9,12 @@ license = "MIT"
 requires-python = ">=3.12,<4.0"
 readme = "README.md"
 keywords = ["protobuf", "uci", "xml", "xsd", "open-arsenal"]
+# Runtime only. Everything here ships to the target system, so keep it short.
 dependencies = [
     "protobuf-py-pure (>=0.7.0,<0.8.0)",
-    "proto-schema-parser (>=2.1.0,<3.0.0)"
+    "proto-schema-parser (>=2.1.0,<3.0.0)",
+    "confluent-kafka (>=2.16.0,<3.0.0)",
+    "textual (>=8.2.0,<9.0.0)"
 ]
 
 
@@ -23,20 +26,28 @@ repository = "https://github.com/jnaujok/pbtrans"
 
 [project.optional-dependencies]
 validate = ["xmlschema (>=4.3.2,<5.0.0)"]
-kafka = ["confluent-kafka (>=2.16.0,<3.0.0)"]
-tui = ["textual (>=8.2.0,<9.0.0)"]
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
+# Development-only tools, in groups that `poetry install` skips unless asked
+# (`poetry install --with dev,test`). None of them ship to the target system.
 [dependency-groups]
 dev = [
-    "pytest (>=9.2.0,<10.0.0)",
-    "pytest-cov (>=7.1.0,<8.0.0)",
     "ruff (>=0.17.6,<0.18.0)",
     "mypy (>=2.4.1,<3.0.0)"
 ]
+test = [
+    "pytest (>=9.2.0,<10.0.0)",
+    "pytest-cov (>=7.1.0,<8.0.0)"
+]
+
+[tool.poetry.group.dev]
+optional = true
+
+[tool.poetry.group.test]
+optional = true
 
 [tool.poetry]
 packages = [{ include = "pbtrans", from = "src" }]

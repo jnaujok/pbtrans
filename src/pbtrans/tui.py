@@ -22,8 +22,8 @@ How the pieces talk:
   ``App.call_from_thread``; widgets are only touched on the UI thread.
 * Python ``logging`` records are routed into the log panel the same way.
 
-Textual is an optional extra (``poetry install --extras tui``) and is imported
-only when this module is.
+Textual is a runtime dependency, but it is imported only when this module is,
+so plain conversions start fast.
 """
 
 from __future__ import annotations
