@@ -24,11 +24,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from . import __version__
-from .config import load_config
+from .config import MappingConfig, load_config
 from .converter import ConversionError, ConversionResult
 from .decoder import DecodeError, PayloadFormat
 from .proto_compiler import ProtoCompileError
 from .proto_loader import SchemaLoadError, iter_messages, load_registry
+from .publish import HOST_ENV, PORT_ENV, Publisher, PublishError
 from .server import DEFAULT_PATTERN, FAILED_DIR, PROCESSED_DIR
 from .xsd_index import Choice, ElementDecl, Particle, SchemaIndex, XsdError
 
@@ -121,6 +122,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"leave handled files in place instead of moving them to {PROCESSED_DIR}/ or {FAILED_DIR}/",
     )
     convert.add_argument(
+        "--kafka",
+        action="store_true",
+        help="publish each converted message to Kafka (see [kafka] in the config); stdout is then quiet",
+    )
+    convert.add_argument(
+        "--bootstrap-servers",
+        metavar="HOST:PORT[,...]",
+        help=f"Kafka brokers (default: ${HOST_ENV}:${PORT_ENV}, [kafka].bootstrap_servers, localhost:9092)",
+    )
+    convert.add_argument(
         "--validate", action="store_true", help="validate output with xmlschema (slow; needs the 'validate' extra)"
     )
 
@@ -173,6 +184,7 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None, stderr
         XsdError,
         ValueError,
         FileNotFoundError,
+        PublishError,
     ) as exc:
         print(f"error: {exc}", file=err)
         return EXIT_ERROR
@@ -203,8 +215,9 @@ def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     pipeline = Pipeline(registry, index, config, envelope=args.message)
     fmt = PayloadFormat(args.format)
     salvage = args.salvage or config.conversion.salvage
+    publisher = _make_publisher(args, config) if args.kafka else None
     if args.server:
-        return _serve(args, pipeline, out, err, fmt=fmt, salvage=salvage)
+        return _serve(args, pipeline, out, err, fmt=fmt, salvage=salvage, publisher=publisher)
 
     all_results: list[tuple[Path, int, ConversionResult]] = []
     had_warnings = False
@@ -226,7 +239,14 @@ def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             for problem in validate_xml(xml_text, args.xsd):
                 had_warnings = True
                 print(f"invalid: {input_path}: {result.uci_name}: {problem}", file=err)
-        _write(xml_text, output_path_for(args.output, input_path, number, result.uci_name, len(all_results)), out, err)
+        if publisher is not None:
+            _publish(publisher, input_path, result, err)
+        target = output_path_for(args.output, input_path, number, result.uci_name, len(all_results))
+        if target is not None or publisher is None:  # with --kafka, stdout stays quiet unless -o is given
+            _write(xml_text, target, out, err)
+    if publisher is not None:
+        publisher.close()  # raises PublishError if any record was not delivered
+        print(f"delivered {publisher.sent} message(s) to Kafka", file=err)
     return EXIT_WARNINGS if had_warnings else EXIT_OK
 
 
@@ -241,11 +261,36 @@ def _write(xml_text: str, target: Path | None, out: TextIO, err: TextIO) -> None
     print(f"wrote {target}", file=err)
 
 
+def _publish(publisher: Publisher, input_path: Path, result: ConversionResult, err: TextIO) -> None:
+    """Queue one result on Kafka and say where it went."""
+    topic = publisher.publish(result)
+    if topic is None:
+        print(f"skipped {input_path.name} ({result.uci_name}): listed in [kafka].skip", file=err)
+    else:
+        print(f"published {input_path.name} ({result.uci_name}) to {topic}", file=err)
+
+
+def _make_publisher(args: argparse.Namespace, config: MappingConfig) -> Publisher:
+    """Create the Kafka publisher before converting anything, so setup errors fail fast."""
+    # Looked up through the module so tests can substitute a fake producer.
+    from . import publish  # noqa: PLC0415
+
+    producer = publish.make_producer(config.kafka, args.bootstrap_servers)
+    return publish.Publisher(producer, config.kafka, pretty=config.conversion.pretty)
+
+
 def _serve(
-    args: argparse.Namespace, pipeline: Pipeline, out: TextIO, err: TextIO, *, fmt: PayloadFormat, salvage: bool
+    args: argparse.Namespace,
+    pipeline: Pipeline,
+    out: TextIO,
+    err: TextIO,
+    *,
+    fmt: PayloadFormat,
+    salvage: bool,
+    publisher: Publisher | None = None,
 ) -> int:
     """Run server mode until interrupted."""
-    from .server import FolderServer  # noqa: PLC0415
+    from .server import FolderServer, Sink  # noqa: PLC0415
 
     if not args.server.is_dir():
         msg = f"--server: {args.server} is not a directory"
@@ -260,10 +305,23 @@ def _serve(
             target = output_path_for(args.output, path, number, result.uci_name, 2) if args.output else None
             _write(result.to_xml(pretty=pretty), target, out, err)
 
+    def publish_results(path: Path, results: Sequence[ConversionResult]) -> None:
+        assert publisher is not None  # only installed when publishing
+        for result in results:
+            _publish(publisher, path, result, err)
+        # Wait for the broker before the file is archived. If delivery fails
+        # this raises, and the server keeps the file and retries it later.
+        publisher.flush()
+
+    sinks: list[Sink] = []
+    if publisher is not None:
+        sinks.append(publish_results)
+    if publisher is None or args.output is not None:  # with --kafka, stdout stays quiet unless -o is given
+        sinks.append(write_results)
     server = FolderServer(
         pipeline,
         args.server,
-        sinks=[write_results],
+        sinks=sinks,
         pattern=args.pattern,
         fmt=fmt,
         salvage=salvage,

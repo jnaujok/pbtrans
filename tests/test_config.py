@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from pbtrans.config import ConfigError, Transform, config_from_dict, load_config, merge_dicts
+from pbtrans.config import ConfigError, KafkaSettings, Transform, config_from_dict, load_config, merge_dicts
 
 
 class TestMergeDicts:
@@ -148,3 +148,49 @@ class TestMappingFor:
     def test_full_name_key(self) -> None:
         config = config_from_dict({"messages": {"pkg.LinkMeasurements": {"uci": "X"}}})
         assert config.mapping_for("pkg.LinkMeasurements") is not None
+
+
+class TestKafkaSettings:
+    def test_defaults(self) -> None:
+        assert config_from_dict({}).kafka == KafkaSettings()
+        assert KafkaSettings().topic == "{message}"
+
+    def test_full(self) -> None:
+        config = config_from_dict(
+            {
+                "kafka": {
+                    "bootstrap_servers": "a:1,b:2",
+                    "topic": "feed.{proto}.{message}",
+                    "topics": {"PositionReport": "positions"},
+                    "skip": ["LinkMeasurements"],
+                    "key": "none",
+                    "client": {"security.protocol": "SSL", "linger.ms": 5, "enable.idempotence": True},
+                }
+            }
+        )
+        assert config.kafka == KafkaSettings(
+            bootstrap_servers="a:1,b:2",
+            topic="feed.{proto}.{message}",
+            topics={"PositionReport": "positions"},
+            skip=frozenset({"LinkMeasurements"}),
+            key="none",
+            client={"security.protocol": "SSL", "linger.ms": "5", "enable.idempotence": "true"},
+        )
+
+    @pytest.mark.parametrize(
+        ("kafka", "message"),
+        [
+            ([], "kafka must be a table"),
+            ({"brokers": "x"}, "unknown kafka option"),
+            ({"topic": "uci.{mesage}"}, "unknown placeholder"),
+            ({"topic": "uci.{message"}, "kafka.topic"),
+            ({"key": "uuid"}, "kafka.key must be one of"),
+            ({"client": {"a": [1]}}, "kafka.client must be a table"),
+            ({"client": "x"}, "kafka.client must be a table"),
+            ({"topics": {"A": 1}}, "kafka.topics"),
+            ({"skip": "LinkMeasurements"}, "kafka.skip must be a list"),
+        ],
+    )
+    def test_validation(self, kafka: object, message: str) -> None:
+        with pytest.raises(ConfigError, match=message):
+            config_from_dict({"kafka": kafka})

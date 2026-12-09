@@ -23,6 +23,7 @@ repository = "https://github.com/jnaujok/pbtrans"
 
 [project.optional-dependencies]
 validate = ["xmlschema (>=4.3.2,<5.0.0)"]
+kafka = ["confluent-kafka (>=2.16.0,<3.0.0)"]
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
@@ -74,5 +75,5 @@ warn_unused_ignores = false
 files = ["src/pbtrans"]
 
 [[tool.mypy.overrides]]
-module = ["proto_schema_parser.*", "antlr4.*", "xmlschema.*"]
+module = ["proto_schema_parser.*", "antlr4.*", "xmlschema.*", "confluent_kafka.*"]
 ignore_missing_imports = true

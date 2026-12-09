@@ -117,10 +117,10 @@ Driven by the live test feed, in this order:
 1. ✅ **Server mode.** `--server DIR` watches a folder and converts files as they
    arrive, archiving them to `processed/` or `failed/`. The server reports each file
    as a `ServerEvent` to listeners, which is how a UI follows it.
-2. 🚧 **Kafka publishing.** Publish each converted message to a topic named after
+2. ✅ **Kafka publishing.** Publish each converted message to a topic named after
    its UCI message (`PositionReportDetailed`). The broker comes from
-   `KAFKA_HOST`/`KAFKA_PORT`. LinkMeasurements is held back for now; it gets
-   special handling later.
+   `KAFKA_HOST`/`KAFKA_PORT`. LinkMeasurements is held back for now (`[kafka].skip`);
+   it gets special handling later.
 3. 📋 **Textual interface.** A terminal UI built with [Textual](https://textual.textualize.io/)
    that runs the server and shows its activity live: files converted, failures,
    publishing status.
