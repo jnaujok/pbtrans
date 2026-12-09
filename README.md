@@ -91,6 +91,8 @@ Output (abridged):
 pbtrans convert -p SCHEMA [-p SCHEMA...] [-I DIR] [--xsd XSD] [-c CONFIG]
                 [-m ENVELOPE] [-f auto|text|binary|delimited] [-o OUT]
                 [--strict] [--salvage] [--validate] INPUT [INPUT...]
+pbtrans convert ... --server DIR [--pattern GLOB] [--poll-interval SEC]
+                [--settle SEC] [--keep] [-o OUTDIR]
 pbtrans list-messages -p SCHEMA [-I DIR]
 pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
 ```
@@ -105,6 +107,20 @@ pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
 * `--validate` checks output against the full XSD (needs `--extras validate`; the first
   run takes about 30 s to build the schema model).
 * Exit codes: `0` clean, `1` error, `2` written with warnings.
+
+### Server mode
+
+`--server DIR` watches a folder and converts files as they arrive, until stopped with
+Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
+
+* Only files matching `--pattern` (default `*PROTOBUF*`) are picked up.
+* A file is read once its size and timestamp stop changing for `--settle` seconds, so
+  half-written files are never read.
+* Converted files move to `DIR/processed/` and files that fail to convert move to
+  `DIR/failed/`, so a restart never converts anything twice. Use `--keep` to leave
+  them in place.
+* Output goes to stdout, or to one file per message in `-o OUTDIR`. If the output
+  can't be written, the file stays in the folder and is retried.
 
 `show-uci` prints the element tree of a UCI message. Its paths are the keys used in
 the mapping config:

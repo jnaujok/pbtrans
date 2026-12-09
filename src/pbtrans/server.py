@@ -1,0 +1,215 @@
+"""Server mode: watch a folder and convert payload files as they arrive.
+
+How it works:
+
+* Every ``poll_interval`` seconds the folder is listed (no third-party file
+  watcher, so it behaves the same on every OS and on network mounts, where
+  inotify-style events are unreliable).
+* A file is processed only once it is *settled*: its size and modification
+  time have not changed between two scans and it is at least ``settle``
+  seconds old. This avoids reading a file the sender is still writing.
+* Each settled file is converted and handed to every *sink* (a callable that
+  receives the file and its results: write XML to a folder, publish, ...).
+* Afterwards the file is moved to ``processed/`` (or ``failed/`` if it could
+  not be converted) inside the watched folder, so a restart never converts a
+  file twice and failures are kept for inspection. With ``archive=False``
+  files stay put and are remembered for the life of the process instead.
+
+If a sink fails (for example, the destination is unreachable) the file is
+left in place and retried on the next scan: losing a message is worse than
+sending it late.
+
+Listeners receive a :class:`ServerEvent` for every file handled (converted,
+failed or deferred for retry). They are how a user interface follows the
+server live without the server knowing anything about the UI. Listener
+errors are logged and ignored, so a broken display never stops conversion.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from time import time
+
+from .converter import ConversionResult
+from .decoder import PayloadFormat
+from .pipeline import Pipeline
+
+__all__ = ["DEFAULT_PATTERN", "FAILED_DIR", "PROCESSED_DIR", "FolderServer", "Listener", "ServerEvent", "Sink"]
+
+LOG = logging.getLogger(__name__)
+
+#: Files the server picks up by default (the feed names them
+#: ``message-PROTOBUF_ENVELOPE-<timestamp>.xml``).
+DEFAULT_PATTERN = "*PROTOBUF*"
+#: Sub-folders (of the watched folder) that converted and failed files move to.
+PROCESSED_DIR, FAILED_DIR = "processed", "failed"
+
+#: Receives one converted file: its path and the results converted from it.
+Sink = Callable[[Path, Sequence[ConversionResult]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ServerEvent:
+    """Something that happened to one file.
+
+    Attributes:
+        kind: ``converted``, ``failed`` (could not be converted; moved to
+            ``failed/``) or ``retry`` (a sink failed; the file stays put).
+        path: The file, at the location it had when it was read.
+        results: The conversion results (empty when ``failed``).
+        error: What went wrong, for ``failed`` and ``retry``.
+    """
+
+    kind: str
+    path: Path
+    results: Sequence[ConversionResult] = ()
+    error: str = ""
+
+
+#: Receives every :class:`ServerEvent`.
+Listener = Callable[[ServerEvent], None]
+
+
+@dataclass
+class _Seen:
+    """What a file looked like at the previous scan."""
+
+    size: int
+    mtime: float
+
+
+@dataclass
+class FolderServer:
+    """Convert files dropped into a folder, as they arrive.
+
+    Attributes:
+        pipeline: Converts one file into results.
+        watch_dir: The folder to watch (not recursive).
+        sinks: Where results go, in order. A sink that raises leaves the
+            file in place to be retried.
+        listeners: Notified of every handled file (for user interfaces).
+        pattern: Glob pattern for files to pick up.
+        fmt: Payload encoding, or ``AUTO``.
+        salvage: Recover truncated binary messages (see
+            :mod:`pbtrans.salvage`).
+        settle: Seconds a file must be unchanged before it is read.
+        archive: Move handled files to ``processed/`` or ``failed/``.
+        clock: Time source (seconds); replaced in tests.
+
+    Example:
+        >>> server = FolderServer(pipeline, Path("/data/in"), sinks=[write_xml])
+        >>> server.run(stop_event, poll_interval=0.5)
+    """
+
+    pipeline: Pipeline
+    watch_dir: Path
+    sinks: list[Sink] = field(default_factory=list)
+    listeners: list[Listener] = field(default_factory=list)
+    pattern: str = DEFAULT_PATTERN
+    fmt: PayloadFormat = PayloadFormat.AUTO
+    salvage: bool = False
+    settle: float = 0.5
+    archive: bool = True
+    clock: Callable[[], float] = time
+    converted: int = 0
+    failed: int = 0
+    _seen: dict[Path, _Seen] = field(default_factory=dict, repr=False)
+    _done: set[Path] = field(default_factory=set, repr=False)
+
+    def scan_once(self) -> int:
+        """Look at the folder once and handle every settled file.
+
+        Returns:
+            How many files were handled (converted or failed) in this scan.
+        """
+        handled = 0
+        now = self.clock()
+        current: dict[Path, _Seen] = {}
+        for path in sorted(self.watch_dir.glob(self.pattern)):
+            if not path.is_file() or path in self._done:
+                continue
+            try:
+                stat = path.stat()
+            except FileNotFoundError:  # removed between listing and stat
+                continue
+            seen = _Seen(stat.st_size, stat.st_mtime)
+            current[path] = seen
+            if self._seen.get(path) != seen or now - seen.mtime < self.settle:
+                continue  # new, still growing, or too fresh: look again next scan
+            if self._handle(path):
+                handled += 1
+                current.pop(path)
+        # Forget files that vanished, so the bookkeeping cannot grow forever.
+        self._seen = current
+        return handled
+
+    def run(self, stop: threading.Event, poll_interval: float = 0.5) -> None:
+        """Scan until ``stop`` is set.
+
+        Args:
+            stop: Set it (for example from a signal handler) to stop after
+                the current scan.
+            poll_interval: Seconds between scans.
+        """
+        LOG.info("watching %s for %s", self.watch_dir, self.pattern)
+        while not stop.is_set():
+            self.scan_once()
+            stop.wait(poll_interval)
+
+    def _handle(self, path: Path) -> bool:
+        """Convert one file and pass it to the sinks.
+
+        Returns:
+            ``True`` if the file is finished with (converted or failed), and
+            ``False`` if a sink failed and it should be retried.
+        """
+        try:
+            results = self.pipeline.convert_file(path, self.fmt, salvage=self.salvage)
+        except Exception as exc:  # one bad file must never stop the server
+            LOG.error("%s: cannot convert: %s", path.name, exc)
+            self.failed += 1
+            self._notify(ServerEvent("failed", path, error=str(exc)))
+            self._finish(path, FAILED_DIR)
+            return True
+        for result in results:
+            for warning in result.warnings:
+                LOG.warning("%s: %s: %s", path.name, result.uci_name, warning)
+        try:
+            for sink in self.sinks:
+                sink(path, results)
+        except Exception as exc:
+            LOG.error("%s: output failed, will retry: %s", path.name, exc)
+            self._notify(ServerEvent("retry", path, results, str(exc)))
+            return False
+        self.converted += 1
+        LOG.info("%s: converted %s", path.name, ", ".join(r.uci_name for r in results) or "nothing")
+        self._notify(ServerEvent("converted", path, results))
+        self._finish(path, PROCESSED_DIR)
+        return True
+
+    def _notify(self, event: ServerEvent) -> None:
+        """Tell every listener; a failing listener is logged, never fatal."""
+        for listener in self.listeners:
+            try:
+                listener(event)
+            except Exception:
+                LOG.exception("listener failed on %s event for %s", event.kind, event.path.name)
+
+    def _finish(self, path: Path, folder: str) -> None:
+        """Archive a handled file, or remember it when archiving is off."""
+        if not self.archive:
+            self._done.add(path)
+            return
+        target_dir = self.watch_dir / folder
+        target_dir.mkdir(exist_ok=True)
+        try:
+            path.replace(target_dir / path.name)
+        except OSError as exc:
+            # Cannot move it (permissions, read-only mount): remember it so
+            # it is not converted again in a loop.
+            LOG.error("%s: cannot move to %s/: %s", path.name, folder, exc)
+            self._done.add(path)

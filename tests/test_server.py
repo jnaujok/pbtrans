@@ -1,0 +1,235 @@
+"""Tests for pbtrans.server (folder watching, with a fake clock)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+from protobuf import Registry
+
+from pbtrans.converter import ConversionResult
+from pbtrans.pipeline import Pipeline
+from pbtrans.server import FAILED_DIR, PROCESSED_DIR, FolderServer, ServerEvent
+from pbtrans.xsd_index import SchemaIndex
+
+from .conftest import make_config
+
+NAME = "message-PROTOBUF_ENVELOPE-1.txtpb"
+
+
+class Clock:
+    """A settable clock; files are given mtimes relative to it."""
+
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def pipeline(registry: Registry, mini_index: SchemaIndex) -> Pipeline:
+    return Pipeline(registry, mini_index, make_config())
+
+
+class Recorder:
+    def __init__(self, fail: int = 0) -> None:
+        self.calls: list[tuple[str, list[str]]] = []
+        self.fail = fail  # raise on the first `fail` calls
+
+    def __call__(self, path: Path, results: Sequence[ConversionResult]) -> None:
+        if self.fail:
+            self.fail -= 1
+            msg = "destination down"
+            raise ConnectionError(msg)
+        self.calls.append((path.name, [r.uci_name for r in results]))
+
+
+def drop(folder: Path, clock: Clock, data: str, name: str = NAME, age: float = 10.0) -> Path:
+    """Create a file whose mtime is `age` seconds before the clock."""
+    path = folder / name
+    path.write_text(data)
+    stamp = clock.now - age
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def make_server(pipeline: Pipeline, folder: Path, clock: Clock, **kwargs: object) -> FolderServer:
+    return FolderServer(pipeline, folder, clock=clock, **kwargs)  # type: ignore[arg-type]
+
+
+class TestScanOnce:
+    def test_file_needs_two_scans(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        assert server.scan_once() == 0  # first sighting: not yet known to be stable
+        assert server.scan_once() == 1
+        assert sink.calls == [(NAME, ["PositionReport"])]
+        assert (tmp_path / PROCESSED_DIR / NAME).exists()
+        assert not (tmp_path / NAME).exists()
+        assert server.converted == 1
+
+    def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        text = (data_dir / "position.txtpb").read_text()
+        drop(tmp_path, clock, text[:20])
+        server.scan_once()
+        drop(tmp_path, clock, text)  # sender is still writing
+        assert server.scan_once() == 0
+        assert server.scan_once() == 1
+        assert sink.calls[0][1] == ["PositionReport"]
+
+    def test_fresh_file_waits_for_settle(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        server = make_server(pipeline, tmp_path, clock, settle=5.0)
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text(), age=1.0)
+        server.scan_once()
+        assert server.scan_once() == 0
+        clock.now += 5.0
+        assert server.scan_once() == 1
+
+    def test_pattern_and_directories_ignored(self, pipeline: Pipeline, tmp_path: Path, clock: Clock) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        drop(tmp_path, clock, "junk", name="other.txt")
+        (tmp_path / "dir-PROTOBUF").mkdir()
+        server.scan_once()
+        assert server.scan_once() == 0
+
+    def test_bad_file_goes_to_failed(self, pipeline: Pipeline, tmp_path: Path, clock: Clock) -> None:
+        events: list[ServerEvent] = []
+        server = make_server(pipeline, tmp_path, clock, listeners=[events.append])
+        drop(tmp_path, clock, "nonsense_field: 1")
+        server.scan_once()
+        assert server.scan_once() == 1
+        assert (tmp_path / FAILED_DIR / NAME).exists()
+        assert server.failed == 1
+        assert [e.kind for e in events] == ["failed"]
+        assert events[0].error
+
+    def test_sink_failure_retries(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
+        sink = Recorder(fail=1)
+        events: list[ServerEvent] = []
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink], listeners=[events.append])
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        server.scan_once()
+        assert server.scan_once() == 0  # sink failed: file stays
+        assert (tmp_path / NAME).exists()
+        assert server.scan_once() == 1
+        assert [e.kind for e in events] == ["retry", "converted"]
+        assert events[0].error == "destination down"
+        assert events[1].results[0].uci_name == "PositionReport"
+
+    def test_keep_mode_remembers(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink], archive=False)
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        drop(tmp_path, clock, "nonsense_field: 1", name="b-PROTOBUF.txtpb")
+        server.scan_once()
+        assert server.scan_once() == 2
+        assert server.scan_once() == 0  # not converted again
+        assert (tmp_path / NAME).exists()
+        assert not (tmp_path / PROCESSED_DIR).exists()
+        assert len(sink.calls) == 1
+
+    def test_unmovable_file_is_remembered(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+
+        def refuse(self: Path, target: Path) -> Path:
+            msg = "read-only"
+            raise OSError(msg)
+
+        monkeypatch.setattr(Path, "replace", refuse)
+        server.scan_once()
+        assert server.scan_once() == 1
+        assert server.scan_once() == 0
+        assert len(sink.calls) == 1
+
+    def test_vanished_file_forgotten(self, pipeline: Pipeline, tmp_path: Path, clock: Clock) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        path = drop(tmp_path, clock, "x")
+        server.scan_once()
+        path.unlink()
+        server.scan_once()
+        assert server._seen == {}
+
+    def test_file_removed_during_scan(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        drop(tmp_path, clock, "x")
+        # Listed and is_file() true, then gone before stat(): a race with the sender.
+        monkeypatch.setattr(Path, "is_file", lambda self: True)
+
+        real_stat = Path.stat
+
+        def gone(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if self.name == NAME:
+                raise FileNotFoundError(self)
+            return real_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "stat", gone)
+        assert server.scan_once() == 0
+
+    def test_broken_listener_is_logged(
+        self,
+        pipeline: Pipeline,
+        tmp_path: Path,
+        clock: Clock,
+        data_dir: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        def broken(event: ServerEvent) -> None:
+            raise RuntimeError
+
+        server = make_server(pipeline, tmp_path, clock, listeners=[broken])
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        server.scan_once()
+        with caplog.at_level(logging.ERROR):
+            assert server.scan_once() == 1
+        assert "listener failed on converted event" in caplog.text
+
+    def test_warnings_logged(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        drop(tmp_path, clock, "position_report { position_report_data { } }")
+        server.scan_once()
+        with caplog.at_level(logging.WARNING):
+            server.scan_once()
+        assert "PositionReport:" in caplog.text
+
+
+class TestRun:
+    def test_stops_when_event_set(self, pipeline: Pipeline, tmp_path: Path, data_dir: Path) -> None:
+        sink = Recorder()
+        stop = threading.Event()
+        path = tmp_path / NAME
+        path.write_text((data_dir / "position.txtpb").read_text())
+        os.utime(path, (1, 1))
+
+        def stop_after_conversion(file: Path, results: Sequence[ConversionResult]) -> None:
+            sink(file, results)
+            stop.set()
+
+        server = FolderServer(pipeline, tmp_path, sinks=[stop_after_conversion], settle=0.0)
+        thread = threading.Thread(target=server.run, args=(stop, 0.01))
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert sink.calls == [(NAME, ["PositionReport"])]

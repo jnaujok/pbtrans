@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 
 import pytest
@@ -203,3 +204,91 @@ class TestHelpers:
         tree = render_uci_tree(mini_index, "PositionReport", max_depth=1)
         assert "Classification" not in tree
         assert "  MessageData [1..1] PositionReportMDT" in tree
+
+
+class TestServerMode:
+    def test_files_and_server_are_exclusive(self, base_args: list[str], data_dir: Path, tmp_path: Path) -> None:
+        code, _, err = run(*base_args, "--server", str(tmp_path), str(data_dir / "position.txtpb"))
+        assert code == EXIT_ERROR
+        assert "either payload files or --server" in err
+        code, _, err = run(*base_args)
+        assert code == EXIT_ERROR
+
+    def test_server_needs_directory(self, base_args: list[str], tmp_path: Path) -> None:
+        code, _, err = run(*base_args, "--server", str(tmp_path / "missing"))
+        assert code == EXIT_ERROR
+        assert "is not a directory" in err
+
+    def test_server_output_must_be_directory(self, base_args: list[str], tmp_path: Path) -> None:
+        code, _, err = run(*base_args, "--server", str(tmp_path), "-o", str(tmp_path / "x.xml"))
+        assert code == EXIT_ERROR
+        assert "-o must be a directory" in err
+
+    @pytest.fixture
+    def stop_after_first_scan(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Run real server mode, but stop it after two scans."""
+        from pbtrans.server import FolderServer
+
+        real_scan = FolderServer.scan_once
+        scans = {"n": 0}
+
+        def scan(self: FolderServer) -> int:
+            handled = real_scan(self)
+            scans["n"] += 1
+            if scans["n"] >= 2:
+                raise KeyboardInterrupt
+            return handled
+
+        monkeypatch.setattr(FolderServer, "scan_once", scan)
+
+    @pytest.mark.usefixtures("stop_after_first_scan")
+    def test_server_writes_stdout(self, base_args: list[str], data_dir: Path, tmp_path: Path) -> None:
+        inbox = tmp_path / "in"
+        inbox.mkdir()
+        (inbox / "m-PROTOBUF-1.txtpb").write_text((data_dir / "position.txtpb").read_text())
+        os.utime(inbox / "m-PROTOBUF-1.txtpb", (1, 1))
+        code, out, err = run(*base_args, "--server", str(inbox), "--poll-interval", "0", "--settle", "0")
+        assert code == EXIT_OK, err
+        assert "<PositionReport" in out
+        assert "stopped: 1 converted, 0 failed" in err
+        assert (inbox / "processed" / "m-PROTOBUF-1.txtpb").exists()
+
+    @pytest.mark.usefixtures("stop_after_first_scan")
+    def test_server_writes_directory_and_keeps(self, base_args: list[str], data_dir: Path, tmp_path: Path) -> None:
+        inbox, outbox = tmp_path / "in", tmp_path / "out"
+        inbox.mkdir()
+        (inbox / "m-PROTOBUF-1.txtpb").write_text((data_dir / "position.txtpb").read_text())
+        os.utime(inbox / "m-PROTOBUF-1.txtpb", (1, 1))
+        code, out, err = run(
+            *base_args, "--server", str(inbox), "-o", str(outbox), "--keep", "--poll-interval", "0", "--settle", "0"
+        )
+        assert code == EXIT_OK, err
+        assert out == ""
+        assert (outbox / "m-PROTOBUF-1_1_PositionReport.xml").exists()
+        assert (inbox / "m-PROTOBUF-1.txtpb").exists()
+
+    def test_sigterm_sets_stop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import signal
+        import threading
+
+        from pbtrans.cli import _stop_on_sigterm
+
+        handlers: dict[int, object] = {}
+        monkeypatch.setattr(signal, "signal", handlers.__setitem__)
+        stop = threading.Event()
+        _stop_on_sigterm(stop)
+        handlers[signal.SIGTERM](signal.SIGTERM, None)  # type: ignore[operator]
+        assert stop.is_set()
+
+    def test_sigterm_skipped_off_main_thread(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import signal
+        import threading
+
+        from pbtrans.cli import _stop_on_sigterm
+
+        calls: list[object] = []
+        monkeypatch.setattr(signal, "signal", lambda *a: calls.append(a))
+        thread = threading.Thread(target=_stop_on_sigterm, args=(threading.Event(),))
+        thread.start()
+        thread.join()
+        assert calls == []
