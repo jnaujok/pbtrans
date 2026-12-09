@@ -176,6 +176,18 @@ class TestSimpleValues:
         assert text(data, "Speed") == "6.0"
         assert text(data, "State") == "FREE_INERTIAL"
 
+    def test_wrap_transform(self, mini_index: SchemaIndex) -> None:
+        config = make_config(
+            messages={
+                "PositionReport": {
+                    "uci": "PositionReport",
+                    "transforms": {"MessageData/PositionReportData/Speed": {"wrap": [0, 5]}},
+                }
+            }
+        )
+        result = Converter(mini_index, config).convert(position(speed=f("speed", 7.0)), context=[header()])
+        assert text(find(result.element, "MessageData/PositionReportData"), "Speed") == "2.0"
+
     def test_now_default(self, mini_index: SchemaIndex) -> None:
         config = make_config()
         config.defaults["MessageHeader/Timestamp"] = "@now"

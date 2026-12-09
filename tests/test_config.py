@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
@@ -81,7 +82,7 @@ class TestConfigFromDict:
                 },
                 "aliases": {"Speed": "spd"},
                 "enums": {"G": "H"},
-                "conversion": {"epoch_unit": "ms", "passthrough": False, "pretty": False},
+                "conversion": {"epoch_unit": "ms", "passthrough": False, "pretty": False, "salvage": True},
             }
         )
         mapping = config.mapping_for("pkg.Pos")
@@ -94,6 +95,21 @@ class TestConfigFromDict:
         assert config.conversion.epoch_unit == "ms"
         assert config.conversion.passthrough is False
         assert config.conversion.pretty is False
+        assert config.conversion.salvage is True
+
+    @pytest.mark.parametrize(
+        ("wrap", "expected"),
+        [
+            ("pi", (-math.pi, math.pi)),
+            ("2pi", (0.0, 2 * math.pi)),
+            ("180", (-180.0, 180.0)),
+            ("360", (0.0, 360.0)),
+            ([-1, 1.5], (-1.0, 1.5)),
+        ],
+    )
+    def test_wrap_option(self, wrap: object, expected: tuple[float, float]) -> None:
+        config = config_from_dict({"messages": {"M": {"uci": "U", "transforms": {"p": {"wrap": wrap}}}}})
+        assert config.mapping_for("M").transforms["p"] == Transform(None, None, expected)
 
     @pytest.mark.parametrize(
         ("data", "message"),
@@ -106,7 +122,13 @@ class TestConfigFromDict:
             ({"aliases": []}, "aliases must be a table of strings"),
             ({"defaults": []}, "defaults must be a table"),
             ({"messages": {"M": {"uci": "U", "transforms": []}}}, "transforms must be a table"),
-            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"factor": 2}}}}}, "'scale' and/or 'offset'"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"factor": 2}}}}}, "'scale', 'offset' and/or 'wrap'"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {}}}}}, "'scale', 'offset' and/or 'wrap'"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"wrap": "tau"}}}}}, "unknown range 'tau'"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"wrap": [1]}}}}}, r"\[low, high\] pair"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"wrap": [True, 2]}}}}}, r"\[low, high\] pair"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"wrap": 3}}}}}, r"\[low, high\] pair"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"wrap": [2, 1]}}}}}, "must be less than"),
             ({"messages": {"M": {"uci": "U", "transforms": {"p": {"scale": "big"}}}}}, "must be numbers"),
         ],
     )

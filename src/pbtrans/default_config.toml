@@ -24,6 +24,7 @@ epoch_unit = "s"     # numeric timestamps are seconds since 1970-01-01T00:00:00Z
 passthrough = true   # fill wrapper elements such as MessageData from the payload itself
 strict = false       # true: fail instead of warning on missing required data
 pretty = true        # indent output
+salvage = false      # true: convert the complete part of truncated binary messages
 
 # Values used when the payload does not carry them. Paths are XSD element
 # paths below the message root. Special values:

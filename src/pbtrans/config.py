@@ -27,6 +27,7 @@ Example user file::
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, field
 from importlib import resources
@@ -36,6 +37,7 @@ from typing import Any
 from .naming import canonical_key
 
 __all__ = [
+    "WRAP_SHORTHANDS",
     "ConfigError",
     "Conversion",
     "MappingConfig",
@@ -52,10 +54,27 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Transform:
-    """A numeric transform applied before formatting: ``value * scale + offset``."""
+    """A numeric transform applied before formatting: ``value * scale + offset``.
+
+    ``wrap`` (optional) then folds the result into the half-open range
+    ``[low, high)``, which is how out-of-range angles such as -7 rad are
+    brought back to about -0.72 rad. TOML accepts a ``[low, high]`` array or one of
+    the shorthands in :data:`WRAP_SHORTHANDS`.
+    """
 
     scale: float | None = None
     offset: float | None = None
+    wrap: tuple[float, float] | None = None
+
+
+# Named ranges for the ``wrap`` transform option. Keeping the full-precision
+# constants here means users never have to type pi into a config file.
+WRAP_SHORTHANDS: dict[str, tuple[float, float]] = {
+    "pi": (-math.pi, math.pi),
+    "2pi": (0.0, 2 * math.pi),
+    "180": (-180.0, 180.0),
+    "360": (0.0, 360.0),
+}
 
 
 @dataclass(slots=True)
@@ -91,12 +110,17 @@ class Conversion:
             ``MessageData`` when the proto puts its fields at top level).
         strict: Treat warnings (missing required data, dropped values) as errors.
         pretty: Indent the XML output.
+        salvage: Convert the complete part of truncated binary messages
+            instead of failing (see :mod:`pbtrans.salvage`). Turn this on
+            for feeds that routinely arrive cut off, such as one message per
+            UDP datagram; ``--salvage`` does the same for one run.
     """
 
     epoch_unit: str = "s"
     passthrough: bool = True
     strict: bool = False
     pretty: bool = True
+    salvage: bool = False
 
 
 @dataclass(slots=True)
@@ -199,24 +223,47 @@ def _str_dict(value: Any, where: str) -> dict[str, str]:
 
 
 def _transforms(value: Any, where: str) -> dict[str, Transform]:
-    """Validate a table of path -> {scale, offset}."""
+    """Validate a table of path -> {scale, offset, wrap}."""
     if not isinstance(value, dict):
         msg = f"{where} must be a table"
         raise ConfigError(msg)
     result: dict[str, Transform] = {}
     for path, spec in value.items():
-        if not isinstance(spec, dict) or not set(spec) <= {"scale", "offset"}:
-            msg = f"{where}.{path} must be a table with 'scale' and/or 'offset'"
+        if not isinstance(spec, dict) or not spec or not set(spec) <= {"scale", "offset", "wrap"}:
+            msg = f"{where}.{path} must be a table with 'scale', 'offset' and/or 'wrap'"
             raise ConfigError(msg)
         try:
-            result[path] = Transform(
-                scale=float(spec["scale"]) if "scale" in spec else None,
-                offset=float(spec["offset"]) if "offset" in spec else None,
-            )
+            scale = float(spec["scale"]) if "scale" in spec else None
+            offset = float(spec["offset"]) if "offset" in spec else None
         except (TypeError, ValueError) as exc:
             msg = f"{where}.{path}: scale/offset must be numbers"
             raise ConfigError(msg) from exc
+        wrap = _wrap_range(spec["wrap"], f"{where}.{path}.wrap") if "wrap" in spec else None
+        result[path] = Transform(scale=scale, offset=offset, wrap=wrap)
     return result
+
+
+def _wrap_range(value: Any, where: str) -> tuple[float, float]:
+    """Validate a ``wrap`` option: a shorthand name or a ``[low, high]`` pair."""
+    if isinstance(value, str):
+        if value not in WRAP_SHORTHANDS:
+            names = ", ".join(repr(name) for name in WRAP_SHORTHANDS)
+            msg = f"{where}: unknown range {value!r} (use {names} or [low, high])"
+            raise ConfigError(msg)
+        return WRAP_SHORTHANDS[value]
+    # bool is an int subclass; reject it explicitly so `wrap = [true, 2]` fails.
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in value)
+    ):
+        msg = f"{where} must be a range name or a [low, high] pair of numbers"
+        raise ConfigError(msg)
+    low, high = float(value[0]), float(value[1])
+    if not low < high:
+        msg = f"{where}: low ({low}) must be less than high ({high})"
+        raise ConfigError(msg)
+    return (low, high)
 
 
 def config_from_dict(data: dict[str, Any]) -> MappingConfig:
@@ -248,7 +295,7 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
         raise ConfigError(msg)
     config.defaults = dict(defaults)
     conversion = data.get("conversion", {})
-    allowed = {"epoch_unit", "passthrough", "strict", "pretty"}
+    allowed = {"epoch_unit", "passthrough", "strict", "pretty", "salvage"}
     if set(conversion) - allowed:
         msg = f"unknown conversion option(s): {sorted(set(conversion) - allowed)}"
         raise ConfigError(msg)
@@ -257,6 +304,7 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
         passthrough=bool(conversion.get("passthrough", True)),
         strict=bool(conversion.get("strict", False)),
         pretty=bool(conversion.get("pretty", True)),
+        salvage=bool(conversion.get("salvage", False)),
     )
     for proto_name, spec in data.get("messages", {}).items():
         if not isinstance(spec, dict) or "uci" not in spec:

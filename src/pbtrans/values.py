@@ -28,6 +28,7 @@ __all__ = [
     "format_datetime",
     "format_duration",
     "format_value",
+    "wrap_value",
 ]
 
 #: Multipliers that turn an epoch number into seconds.
@@ -83,12 +84,15 @@ class FormatOptions:
         epoch_unit: Unit for numeric timestamps (``s``, ``ms``, ``us``, ``ns``).
         scale: Multiply numeric values by this factor (e.g. degrees->radians).
         offset: Then add this offset.
+        wrap: Then fold the result into ``[low, high)`` (e.g. angles into
+            [-pi, pi)). Applied last so it sees the final unit.
         enum_aliases: Explicit protobuf-enum-name -> XSD-value overrides.
     """
 
     epoch_unit: str = "s"
     scale: float | None = None
     offset: float | None = None
+    wrap: tuple[float, float] | None = None
     enum_aliases: Mapping[str, str] | None = None
 
 
@@ -129,8 +133,8 @@ def format_value(value: Any, target: SimpleTypeInfo, options: FormatOptions | No
 
 
 def _apply_numeric_transform(value: Any, opts: FormatOptions) -> Any:
-    """Apply ``scale``/``offset`` to plain numbers (never to bools or enums)."""
-    if (opts.scale is None and opts.offset is None) or isinstance(value, bool):
+    """Apply ``scale``/``offset``/``wrap`` to plain numbers (never to bools or enums)."""
+    if (opts.scale is None and opts.offset is None and opts.wrap is None) or isinstance(value, bool):
         return value
     if not isinstance(value, int | float):
         return value
@@ -139,7 +143,29 @@ def _apply_numeric_transform(value: Any, opts: FormatOptions) -> Any:
         result *= opts.scale
     if opts.offset is not None:
         result += opts.offset
+    if opts.wrap is not None:
+        result = wrap_value(result, *opts.wrap)
     return result
+
+
+def wrap_value(value: float, low: float, high: float) -> float:
+    """Fold ``value`` into the half-open range ``[low, high)``.
+
+    Python's ``%`` already returns a result with the sign of the divisor, so
+    ``(value - low) % span`` is always in ``[0, span)`` even for negative
+    input; no extra branch is needed. NaN and infinities are returned
+    unchanged, because there is no meaningful place to fold them to.
+
+    Example: ``wrap_value(-7.0, -math.pi, math.pi)`` is about -0.7168
+    (-7 rad is a little over one full turn clockwise).
+    """
+    if not math.isfinite(value):
+        return value
+    span = high - low
+    result = low + (value - low) % span
+    # Floating-point rounding can land exactly on `high` for values just
+    # below `low`; keep the half-open contract.
+    return low if result >= high else result
 
 
 def _format_enumeration(value: Any, target: SimpleTypeInfo, opts: FormatOptions) -> str:

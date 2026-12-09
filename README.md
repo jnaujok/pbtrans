@@ -90,7 +90,7 @@ Output (abridged):
 ```text
 pbtrans convert -p SCHEMA [-p SCHEMA...] [-I DIR] [--xsd XSD] [-c CONFIG]
                 [-m ENVELOPE] [-f auto|text|binary|delimited] [-o OUT]
-                [--strict] [--validate] INPUT [INPUT...]
+                [--strict] [--salvage] [--validate] INPUT [INPUT...]
 pbtrans list-messages -p SCHEMA [-I DIR]
 pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
 ```
@@ -99,6 +99,9 @@ pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
 * `-f auto` picks text or binary from the file suffix, then by sniffing the bytes. Use
   `delimited` for a stream of varint-length-prefixed messages.
 * `-o` writes a single `.xml` file, or a directory with one file per payload.
+* `--salvage` converts what arrived of a truncated binary message (for example one cut off
+  by a UDP datagram limit). Complete fields are kept, the cut-off tail is dropped, and the
+  result carries a warning naming what was lost.
 * `--validate` checks output against the full XSD (needs `--extras validate`; the first
   run takes about 30 s to build the schema model).
 * Exit codes: `0` clean, `1` error, `2` written with warnings.
@@ -128,9 +131,11 @@ uci = "CommTerminalActivity"       # UCI message to produce
 [messages.LinkMeasurements.fields]
 "MessageData/Activity/LinkStatistics/TxLatency" = "tx_latency_seconds"
 
-# Numeric transforms: value * scale + offset
+# Numeric transforms: value * scale + offset, then optionally wrap into
+# [low, high). wrap takes [low, high] or "pi" (-pi..pi), "2pi", "180", "360".
 [messages.PositionReportDetailed.transforms]
 "MessageData/PositionReportData/Kinematics/Position/AbsolutePoint/Latitude" = { scale = 0.017453292519943295 }
+"MessageData/PositionReportData/Kinematics/Orientation/Yaw" = { wrap = "pi" }
 
 [aliases]           # XSD element name -> protobuf field name, everywhere
 [enums]             # protobuf enum value -> XSD value, everywhere
@@ -142,6 +147,7 @@ uci = "CommTerminalActivity"       # UCI message to produce
 epoch_unit = "s"    # numeric timestamps: s, ms, us or ns
 passthrough = true  # fill wrapper elements (MessageData...) from the payload itself
 strict = false
+salvage = false     # true: always convert truncated binaries (like --salvage)
 ```
 
 ### How fields are matched

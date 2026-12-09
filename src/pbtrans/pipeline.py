@@ -20,7 +20,7 @@ from protobuf import DescMessage, Registry
 
 from .config import MappingConfig, MessageMapping
 from .converter import ConversionError, ConversionResult, Converter
-from .decoder import PayloadFormat, ProtoNode, decode_file
+from .decoder import PayloadFormat, ProtoNode, decode, detect_format, message_to_node
 from .naming import match_name
 from .proto_loader import find_message
 from .xsd_index import SchemaIndex
@@ -134,14 +134,43 @@ class Pipeline:
                 results.append(self.converter.convert(payload.node, payload.mapping, context))
         return results
 
-    def convert_file(self, path: str | Path, fmt: PayloadFormat = PayloadFormat.AUTO) -> list[ConversionResult]:
+    def convert_file(
+        self,
+        path: str | Path,
+        fmt: PayloadFormat = PayloadFormat.AUTO,
+        *,
+        salvage: bool = False,
+    ) -> list[ConversionResult]:
         """Decode one payload file and convert every payload in it.
 
         Args:
             path: The payload file (text, binary or delimited).
             fmt: The encoding, or ``AUTO``.
+            salvage: For binary input, keep the complete fields of a
+                truncated message (for example one cut off by a UDP datagram
+                limit) instead of failing. Every result from a salvaged file
+                carries a warning naming the dropped fields.
 
         Returns:
             One result per payload.
         """
-        return self.convert_nodes(decode_file(path, self.envelope, fmt))
+        file_path = Path(path)
+        data = file_path.read_bytes()
+        if fmt is PayloadFormat.AUTO:
+            fmt = detect_format(data, file_path)
+        notice: str | None = None
+        if salvage and fmt is PayloadFormat.BINARY:
+            # Imported lazily: salvage is an opt-in recovery path.
+            from .salvage import salvage_truncated  # noqa: PLC0415
+
+            salvaged = salvage_truncated(data, self.envelope)
+            if salvaged.truncated:
+                data = salvaged.data
+                dropped = ", ".join(salvaged.dropped)
+                notice = f"input was truncated at {file_path.stat().st_size} bytes; dropped incomplete {dropped}"
+        nodes = [message_to_node(m) for m in decode(data, self.envelope, fmt, file_path)]
+        results = self.convert_nodes(nodes)
+        if notice is not None:
+            for result in results:
+                result.warnings.insert(0, notice)
+        return results
