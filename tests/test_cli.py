@@ -11,7 +11,16 @@ from protobuf import Registry
 from protobuf.txtpb import message_from_text
 
 from pbtrans import __version__
-from pbtrans.cli import EXIT_ERROR, EXIT_OK, EXIT_WARNINGS, build_parser, main, output_path_for, render_uci_tree
+from pbtrans.cli import (
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_WARNINGS,
+    _default_to_convert,
+    build_parser,
+    main,
+    output_path_for,
+    render_uci_tree,
+)
 from pbtrans.proto_loader import find_message
 from pbtrans.xsd_index import SchemaIndex
 
@@ -58,6 +67,26 @@ class TestParser:
         with pytest.raises(SystemExit):
             build_parser().parse_args([])
 
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            (["--server", "/mnt/c/Long Dir"], ["convert", "--server", "/mnt/c/Long Dir"]),
+            (["-o", "out", "a.txtpb"], ["convert", "-o", "out", "a.txtpb"]),
+            (["-v", "-p", "x.proto"], ["-v", "convert", "-p", "x.proto"]),
+            (["convert", "-p", "x"], ["convert", "-p", "x"]),
+            (["-v", "show-uci", "X"], ["-v", "show-uci", "X"]),
+            (["--version"], ["--version"]),
+            ([], []),
+        ],
+    )
+    def test_convert_is_the_default_command(self, argv: list[str], expected: list[str]) -> None:
+        assert _default_to_convert(argv) == expected
+
+    def test_runs_without_subcommand(self, base_args: list[str], data_dir: Path) -> None:
+        code, out, _ = run(*base_args[1:], str(data_dir / "position.txtpb"))
+        assert code == EXIT_OK
+        assert "<PositionReport" in out
+
     def test_version(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit):
             build_parser().parse_args(["--version"])
@@ -90,6 +119,15 @@ class TestConvert:
         )
         assert code == EXIT_OK
         assert sorted(p.name for p in out_dir.iterdir()) == ["position_1_PositionReport.xml"]
+
+    def test_existing_output_directory(self, base_args: list[str], data_dir: Path, tmp_path: Path) -> None:
+        out_dir = tmp_path / "already here"
+        out_dir.mkdir()
+        (out_dir / "unrelated.txt").write_text("keep me")
+        for _ in range(2):  # a second run overwrites its own output
+            code, _, err = run(*base_args, "-o", str(out_dir), str(data_dir / "position.txtpb"))
+            assert code == EXIT_OK, err
+        assert sorted(p.name for p in out_dir.iterdir()) == ["position_1_PositionReport.xml", "unrelated.txt"]
 
     def test_warnings_exit_code_and_notes(self, base_args: list[str], tmp_path: Path) -> None:
         payload = tmp_path / "p.txtpb"
@@ -266,6 +304,38 @@ class TestServerMode:
         assert out == ""
         assert (outbox / "m-PROTOBUF-1_1_PositionReport.xml").exists()
         assert (inbox / "m-PROTOBUF-1.txtpb").exists()
+
+    def test_output_into_existing_watched_folder(
+        self, base_args: list[str], data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Output names keep the input stem, so they match *PROTOBUF*; the
+        # server must not pick its own XML back up.
+        from pbtrans.server import FolderServer
+
+        inbox = tmp_path / "Long Folder Name With Spaces"
+        inbox.mkdir()
+        (inbox / "m-PROTOBUF-1.txtpb").write_text((data_dir / "position.txtpb").read_text())
+        os.utime(inbox / "m-PROTOBUF-1.txtpb", (1, 1))
+        output = inbox / "m-PROTOBUF-1_1_PositionReport.xml"
+        real_scan, scans = FolderServer.scan_once, {"n": 0}
+
+        def scan(self: FolderServer) -> int:
+            if output.exists():
+                os.utime(output, (1, 1))  # old enough to be picked up, were it not ignored
+            handled = real_scan(self)
+            scans["n"] += 1
+            if scans["n"] >= 5:
+                raise KeyboardInterrupt
+            return handled
+
+        monkeypatch.setattr(FolderServer, "scan_once", scan)
+        code, _, err = run(
+            *base_args[1:], "--server", str(inbox), "-o", str(inbox), "--poll-interval", "0", "--settle", "0"
+        )
+        assert code == EXIT_OK, err
+        assert output.exists()
+        assert not (inbox / "failed").exists()
+        assert (inbox / "processed" / "m-PROTOBUF-1.txtpb").exists()
 
     def test_sigterm_sets_stop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import signal

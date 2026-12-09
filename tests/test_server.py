@@ -79,6 +79,19 @@ class TestScanOnce:
         assert not (tmp_path / NAME).exists()
         assert server.converted == 1
 
+    def test_ignored_paths_are_skipped(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        path = drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        monkeypatch.chdir(tmp_path)
+        server.ignore(Path(NAME))  # relative spelling of the same file
+        server.scan_once()
+        assert server.scan_once() == 0
+        assert sink.calls == []
+        assert path.exists()
+
     def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
         sink = Recorder()
         server = make_server(pipeline, tmp_path, clock, sinks=[sink])

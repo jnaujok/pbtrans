@@ -1,6 +1,6 @@
 [project]
 name = "pbtrans"
-version = "0.1.0"
+version = "1.0.0"
 description = "Convert protobuf-encoded messages (text or binary) to UCI XML per the OpenArsenal schema"
 authors = [
     {name = "Jeffrey Naujok"}
