@@ -254,3 +254,20 @@ class TestLinkSources:
     def test_validation(self, links: object, message: str) -> None:
         with pytest.raises(ConfigError, match=message):
             config_from_dict({"links": links})
+
+
+def test_feed_example_config_loads() -> None:
+    """examples/feed.toml stays valid and zero-fills every required KinematicsError term."""
+    from pathlib import Path
+
+    from pbtrans.config import load_config
+
+    config = load_config(Path(__file__).parent.parent / "examples" / "feed.toml")
+    prd = config.mapping_for("PositionReportDetailed")
+    assert prd is not None
+    zeros = {path: value for path, value in prd.defaults.items() if "/KinematicsError/" in path}
+    assert len(zeros) == 10
+    assert set(zeros.values()) == {0.0}
+    assert config.conversion.salvage is True
+    assert "LinkMeasurements" in config.kafka.skip
+    assert [source.message for source in config.links] == ["SubsystemStatus", "LinkMeasurements"]

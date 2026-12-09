@@ -96,7 +96,10 @@ poetry run pbtrans convert \
 
 `examples/feed.proto` is the schema of the live test feed (envelope plus the
 PositionReportDetailed, SubsystemStatus and LinkMeasurements payloads). Pass it with
-`-p examples/feed.proto` and a mapping config for that feed.
+`-p examples/feed.proto -c examples/feed.toml`. That config zero-fills the
+PositionReportDetailed KinematicsError covariances the feed never sends (A-GRA 6.0a
+requires them), recovers truncated binaries, keeps LinkMeasurements off Kafka and sets up
+the live link view.
 
 Output (abridged):
 

@@ -1,0 +1,70 @@
+# Mapping config for the live test feed (examples/feed.proto) to A-GRA 6.0a UCI.
+#
+#   pbtrans --server DIR -p examples/feed.proto -c examples/feed.toml \
+#           --xsd A-GRA_MessageDefinitions_v6_0_a.xsd --kafka --tui
+#
+# LinkMeasurements has no A-GRA 6.0a element; without a schema that defines
+# it those files fail to convert (it is not published to Kafka either way).
+[envelope]
+message = "Envelope"
+
+[messages.LinkMeasurements]
+uci = "LinkMeasurements"   # not in A-GRA 6.0a: needs a schema that defines it
+
+[messages.LinkMeasurements.fields]
+"MessageData/NeighborMeasurement" = "message"
+
+# LinkMeasurements angles are radians, converted from degrees without
+# wrapping. No scaling; just fold azimuth into [-pi, pi).
+[messages.LinkMeasurements.transforms]
+"MessageData/NeighborMeasurement/Measurement/Angle/Azimuth" = { wrap = "pi" }
+
+[messages.SubsystemStatus]
+uci = "SubsystemStatus"
+
+# The feed never sends KinematicsError, which 6.0a requires: fill the required
+# position and velocity covariance terms with zeros, so they don't warn.
+[messages.PositionReportDetailed]
+uci = "PositionReportDetailed"
+
+[messages.PositionReportDetailed.defaults]
+"MessageData/PositionReportData/KinematicsError/PositionPositionCovariance/PnPn" = 0.0
+"MessageData/PositionReportData/KinematicsError/PositionPositionCovariance/PnPe" = 0.0
+"MessageData/PositionReportData/KinematicsError/PositionPositionCovariance/PePe" = 0.0
+"MessageData/PositionReportData/KinematicsError/PositionVelocityCovariance/PnVn" = 0.0
+"MessageData/PositionReportData/KinematicsError/PositionVelocityCovariance/PnVe" = 0.0
+"MessageData/PositionReportData/KinematicsError/PositionVelocityCovariance/PeVn" = 0.0
+"MessageData/PositionReportData/KinematicsError/PositionVelocityCovariance/PeVe" = 0.0
+"MessageData/PositionReportData/KinematicsError/VelocityVelocityCovariance/VnVn" = 0.0
+"MessageData/PositionReportData/KinematicsError/VelocityVelocityCovariance/VnVe" = 0.0
+"MessageData/PositionReportData/KinematicsError/VelocityVelocityCovariance/VeVe" = 0.0
+
+[conversion]
+salvage = true   # binary messages are often cut off at the UDP datagram size
+
+[kafka]
+skip = ["LinkMeasurements"]   # handled separately; not published
+
+# Live link view (--tui). Both messages key links on the neighbour's label.
+[[links]]
+message = "SubsystemStatus"
+items = "message_data.extended_status.link_status"
+key = "neighbor_id.descriptive_label"
+[links.columns]
+"RSSI" = { path = "average_rssi", format = ".2f" }
+"SNR (dB)" = { path = "average_snr", format = ".2f" }
+"Latency" = "latency"
+"Tx bps" = "current_data_rate_transmit"
+"Rx bps" = "current_data_rate_receive"
+"Resources %" = "resources"
+
+[[links]]
+message = "LinkMeasurements"
+items = "message_data.message"
+key = "neighbor_id.descriptive_label"
+[links.columns]
+# Feed sends unwrapped radians; show degrees in -180..180.
+"Az (°)" = { path = "measurement.angle.azimuth", scale = 57.29577951308232, wrap = "180", format = ".2f" }
+"El (°)" = { path = "measurement.angle.elevation", scale = 57.29577951308232, format = ".3f" }
+"ToF (s)" = { path = "measurement.time.time_of_flight", format = ".4g" }
+"SNR (dB)" = { path = "metrics.average_snr", format = ".2f" }
