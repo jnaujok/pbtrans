@@ -112,6 +112,7 @@ class TestScanOnce:
         server.sinks = [stop_after_first]
         assert server.scan_once(stop) == 1
         assert [name for name, _ in sink.calls] == ["m-PROTOBUF-0.txtpb"]
+        assert server.scan_once(stop) == 0  # already stopped: not even the look at the folder runs
 
     def test_backlog_and_case_insensitive_pattern(
         self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
@@ -206,6 +207,71 @@ class TestScanOnce:
         assert messages[1] == "checking 3 matching file(s) ..."
         assert "checked 2 of 3 file(s)" in messages
         assert messages[-1].startswith(f"found 3 matching file(s) in {tmp_path}; converting them")
+
+    def test_oldest_file_first_not_name_order(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        text = (data_dir / "position.txtpb").read_text()
+        # Names sort the opposite way to the times the files arrived.
+        for name, age in (("c-PROTOBUF.txtpb", 30), ("b-PROTOBUF.txtpb", 20), ("a-PROTOBUF.txtpb", 10)):
+            drop(tmp_path, clock, text, name=name, age=age)
+        server.scan_once()
+        assert server.scan_once() == 3
+        assert [name for name, _ in sink.calls] == ["c-PROTOBUF.txtpb", "b-PROTOBUF.txtpb", "a-PROTOBUF.txtpb"]
+
+    def test_same_time_falls_back_to_name_timestamp(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        # All copied at once (same file times); the stamps in the names say the real order,
+        # which plain name order would get wrong here.
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        names = ["a-PROTOBUF-20300101-000002.txtpb", "b-PROTOBUF-20300101-000001.txtpb", "c-PROTOBUF-nostamp.txtpb"]
+        for name in names:
+            drop(tmp_path, clock, (data_dir / "position.txtpb").read_text(), name=name)
+        server.scan_once()
+        server.scan_once()
+        assert [name for name, _ in sink.calls] == [names[1], names[0], names[2]]
+
+    def test_same_time_falls_back_to_name(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        for name in ("b-PROTOBUF.txtpb", "a-PROTOBUF.txtpb"):
+            drop(tmp_path, clock, (data_dir / "position.txtpb").read_text(), name=name)
+        server.scan_once()
+        server.scan_once()
+        assert [name for name, _ in sink.calls] == ["a-PROTOBUF.txtpb", "b-PROTOBUF.txtpb"]
+
+    def test_newer_file_waits_for_older_one_still_being_written(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        text = (data_dir / "position.txtpb").read_text()
+        drop(tmp_path, clock, text[:20], name="old-PROTOBUF.txtpb", age=20)
+        drop(tmp_path, clock, text, name="new-PROTOBUF.txtpb", age=10)
+        server.scan_once()
+        drop(tmp_path, clock, text, name="old-PROTOBUF.txtpb", age=20)  # the sender finishes writing it
+        assert server.scan_once() == 0  # the older file changed, so nothing newer goes first
+        assert server.scan_once() == 2
+        assert [name for name, _ in sink.calls] == ["old-PROTOBUF.txtpb", "new-PROTOBUF.txtpb"]
+
+    def test_failed_output_holds_back_newer_files(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        sink = Recorder(fail=1)
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        text = (data_dir / "position.txtpb").read_text()
+        drop(tmp_path, clock, text, name="old-PROTOBUF.txtpb", age=20)
+        drop(tmp_path, clock, text, name="new-PROTOBUF.txtpb", age=10)
+        server.scan_once()
+        assert server.scan_once() == 0  # first file's output failed: stop, don't jump ahead
+        assert server.scan_once() == 2
+        assert [name for name, _ in sink.calls] == ["old-PROTOBUF.txtpb", "new-PROTOBUF.txtpb"]
 
     def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
         sink = Recorder()
@@ -391,3 +457,47 @@ class TestRun:
         thread.join(timeout=10)
         assert not thread.is_alive()
         assert sink.calls == [(NAME, ["PositionReport"])]
+
+
+class TestCreationTime:
+    def test_birthtime_when_the_platform_has_it(self) -> None:
+        from types import SimpleNamespace
+
+        from pbtrans.server import creation_time
+
+        stat = SimpleNamespace(st_birthtime=100, st_mtime=200.0)
+        assert creation_time(stat) == 100.0  # type: ignore[arg-type]
+
+    def test_modified_time_otherwise(self) -> None:
+        from types import SimpleNamespace
+
+        from pbtrans.server import creation_time
+
+        assert creation_time(SimpleNamespace(st_mtime=200.0)) == 200.0  # type: ignore[arg-type]
+
+
+class TestNameTimestamp:
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("message-PROTOBUF_ENVELOPE-20300102-030405-123-000001.xml", "2030-01-02T03:04:05+00:00"),
+            ("20300102-030405.bin", "2030-01-02T03:04:05+00:00"),
+            ("x-99999999-000000-20300102-030405.bin", "2030-01-02T03:04:05+00:00"),  # skips a non-date
+        ],
+    )
+    def test_parses(self, name: str, expected: str) -> None:
+        from datetime import datetime
+
+        from pbtrans.server import name_timestamp
+
+        assert name_timestamp(name) == datetime.fromisoformat(expected).timestamp()
+
+    @pytest.mark.parametrize(
+        "name", ["plain.bin", "120300102-030405.bin", "20300102-0304051.bin", "20300102_030405.bin"]
+    )
+    def test_no_stamp_sorts_last(self, name: str) -> None:
+        import math
+
+        from pbtrans.server import name_timestamp
+
+        assert name_timestamp(name) == math.inf

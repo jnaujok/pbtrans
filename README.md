@@ -179,6 +179,11 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
   on the `--tui` Totals tab and in the summary printed when the server stops.
 * A file is read once its size and timestamp stop changing for `--settle` seconds, so
   half-written files are never read.
+* Files are converted oldest first: by creation time where the filesystem reports it
+  (Windows, macOS), otherwise by modification time (Linux and WSL don't report creation
+  time). Ties go to the `YYYYmmdd-HHMMss` date and time in the file name, then the name.
+  Order is strict: a newer file waits while an older one is still being written, or
+  while its output is being retried.
 * Converted files move to `DIR/processed/` and files that fail to convert move to
   `DIR/failed/`, so a restart never converts anything twice. Use `--keep` to leave
   them in place.

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import math
 import os
 import re
 import threading
@@ -36,6 +37,7 @@ import time as _time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from time import time
 
@@ -43,7 +45,17 @@ from .converter import ConversionResult
 from .decoder import PayloadFormat
 from .pipeline import Pipeline
 
-__all__ = ["DEFAULT_PATTERN", "FAILED_DIR", "PROCESSED_DIR", "FolderServer", "Listener", "ServerEvent", "Sink"]
+__all__ = [
+    "DEFAULT_PATTERN",
+    "FAILED_DIR",
+    "PROCESSED_DIR",
+    "FolderServer",
+    "Listener",
+    "ServerEvent",
+    "Sink",
+    "creation_time",
+    "name_timestamp",
+]
 
 LOG = logging.getLogger(__name__)
 
@@ -93,6 +105,38 @@ class _Seen:
 
     size: int
     mtime: float
+
+
+#: A date and time in a file name, e.g. ``message-20301231-235959-123.bin``.
+_NAME_STAMP = re.compile(r"(?<!\d)(\d{8})-(\d{6})(?!\d)")
+
+
+def name_timestamp(name: str) -> float:
+    """The ``YYYYmmdd-HHMMss`` date and time in a file name, as UTC seconds.
+
+    The last tie-breaker for ordering, after creation and modification time:
+    many feeds name files by when they were written, which survives copying
+    when file times don't. Returns ``inf`` (sorts last) when there is none.
+    """
+    for match in _NAME_STAMP.finditer(name):
+        try:
+            when = datetime.strptime(match.group(1) + match.group(2), "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+        except ValueError:  # eight digits that aren't a date
+            continue
+        return when.timestamp()
+    return math.inf
+
+
+def creation_time(stat: os.stat_result) -> float:
+    """When a file was created, as well as the platform can tell.
+
+    ``st_birthtime`` exists on Windows, macOS and the BSDs. Linux (WSL
+    included) doesn't report it through ``os.stat``, and ``st_ctime`` there is
+    the last metadata change, not creation, so the modification time stands in:
+    for files written once and dropped into the folder the two are the same.
+    """
+    birth = getattr(stat, "st_birthtime", None)
+    return float(birth) if birth is not None else stat.st_mtime
 
 
 @dataclass
@@ -157,6 +201,14 @@ class FolderServer:
     def scan_once(self, stop: threading.Event | None = None) -> int:
         """Look at the folder once and handle every settled file.
 
+        Files are handled oldest first by :func:`creation_time`, then
+        modification time, then the date and time in the name
+        (:func:`name_timestamp`), then the name itself. Order is kept strictly: the scan stops
+        at the first file that isn't ready yet (still being written) or whose
+        output failed (to be retried), rather than skipping ahead to newer
+        files. Converting a file that fails goes to ``failed/`` and does not
+        hold up the rest.
+
         Args:
             stop: When set, the scan ends before the next file, so a quit
                 takes effect after at most one file instead of a whole backlog.
@@ -174,7 +226,10 @@ class FolderServer:
         self.pending = len(candidates)
         if first and candidates:
             LOG.info("checking %s matching file(s) ...", f"{len(candidates):,}")
+        # Pass 1: look at every file (the bookkeeping for "unchanged since the
+        # last scan" needs them all) and note when each was created.
         next_report = _time.monotonic() + PROGRESS_EVERY
+        queue: list[tuple[float, float, float, str, Path]] = []
         for checked, path in enumerate(candidates):
             if stop is not None and stop.is_set():
                 break
@@ -186,14 +241,21 @@ class FolderServer:
             except FileNotFoundError:  # removed between listing and stat
                 self.pending -= 1
                 continue
-            seen = _Seen(stat.st_size, stat.st_mtime)
-            current[path] = seen
+            current[path] = _Seen(stat.st_size, stat.st_mtime)
+            queue.append((creation_time(stat), stat.st_mtime, name_timestamp(path.name), path.name, path))
+        # Pass 2: handle them oldest first, without skipping ahead.
+        queue.sort()
+        for *_, path in queue:
+            if stop is not None and stop.is_set():
+                break
+            seen = current[path]
             if self._seen.get(path) != seen or now - seen.mtime < self.settle:
-                continue  # new, still growing, or too fresh: look again next scan
-            if self._handle(path):
-                handled += 1
-                self.pending -= 1
-                current.pop(path)
+                break  # new, still growing, or too fresh: wait for it before newer files
+            if not self._handle(path):
+                break  # output failed; retry this file before any newer one
+            handled += 1
+            self.pending -= 1
+            current.pop(path)
         # Forget files that vanished, so the bookkeeping cannot grow forever.
         self._seen = current
         if self.scans == 0:
@@ -202,7 +264,7 @@ class FolderServer:
         return handled
 
     def _list_candidates(self) -> list[Path]:
-        """Matching, not yet handled files in the folder, sorted by name.
+        """Matching, not yet handled files in the folder (unordered).
 
         One directory read with ``os.scandir``: its entries know whether they
         are files without a separate ``stat``, which matters on slow mounts
@@ -221,7 +283,6 @@ class FolderServer:
                 if path in self._done or (self._ignored and path.resolve() in self._ignored):
                     continue
                 found.append(path)
-        found.sort()
         return found
 
     def _report_first_scan(self, matched: int) -> None:
