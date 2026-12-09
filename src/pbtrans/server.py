@@ -27,7 +27,9 @@ errors are logged and ignored, so a broken display never stops conversion.
 
 from __future__ import annotations
 
+import fnmatch
 import logging
+import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -92,7 +94,8 @@ class FolderServer:
         sinks: Where results go, in order. A sink that raises leaves the
             file in place to be retried.
         listeners: Notified of every handled file (for user interfaces).
-        pattern: Glob pattern for files to pick up.
+        pattern: Glob pattern for files to pick up, matched without regard
+            to case (feeds often come from Windows machines).
         fmt: Payload encoding, or ``AUTO``.
         salvage: Recover truncated binary messages (see
             :mod:`pbtrans.salvage`).
@@ -117,6 +120,11 @@ class FolderServer:
     clock: Callable[[], float] = time
     converted: int = 0
     failed: int = 0
+    #: Matching files in the folder that are not handled yet, kept current
+    #: during a scan so a user interface can show the backlog shrinking.
+    pending: int = 0
+    #: Completed scans; the first one only takes stock of what is there.
+    scans: int = 0
     _seen: dict[Path, _Seen] = field(default_factory=dict, repr=False)
     _done: set[Path] = field(default_factory=set, repr=False)
     _ignored: set[Path] = field(default_factory=set, repr=False)
@@ -144,16 +152,15 @@ class FolderServer:
         handled = 0
         now = self.clock()
         current: dict[Path, _Seen] = {}
-        for path in sorted(self.watch_dir.glob(self.pattern)):
+        candidates = self._list_candidates()
+        self.pending = len(candidates)
+        for path in candidates:
             if stop is not None and stop.is_set():
                 break
-            if not path.is_file() or path in self._done:
-                continue
-            if self._ignored and path.resolve() in self._ignored:
-                continue
             try:
                 stat = path.stat()
             except FileNotFoundError:  # removed between listing and stat
+                self.pending -= 1
                 continue
             seen = _Seen(stat.st_size, stat.st_mtime)
             current[path] = seen
@@ -161,10 +168,56 @@ class FolderServer:
                 continue  # new, still growing, or too fresh: look again next scan
             if self._handle(path):
                 handled += 1
+                self.pending -= 1
                 current.pop(path)
         # Forget files that vanished, so the bookkeeping cannot grow forever.
         self._seen = current
+        if self.scans == 0:
+            self._report_first_scan(len(candidates))
+        self.scans += 1
         return handled
+
+    def _list_candidates(self) -> list[Path]:
+        """Matching, not yet handled files in the folder, sorted by name.
+
+        One directory read with ``os.scandir``: its entries know whether they
+        are files without a separate ``stat``, which matters on slow mounts
+        (a Windows drive under WSL can take a millisecond or more per call,
+        so a folder of 50,000 files would otherwise cost minutes per scan).
+        """
+        pattern = self.pattern.lower()
+        found: list[Path] = []
+        with os.scandir(self.watch_dir) as entries:
+            for entry in entries:
+                if not fnmatch.fnmatchcase(entry.name.lower(), pattern):
+                    continue
+                if not entry.is_file():  # folders, dangling links; never raises
+                    continue
+                path = self.watch_dir / entry.name
+                if path in self._done or (self._ignored and path.resolve() in self._ignored):
+                    continue
+                found.append(path)
+        found.sort()
+        return found
+
+    def _report_first_scan(self, matched: int) -> None:
+        """Say what the first look found; explain an empty match."""
+        if matched:
+            LOG.info("found %d matching file(s) in %s", matched, self.watch_dir)
+            return
+        try:
+            with os.scandir(self.watch_dir) as entries:
+                others = sorted(e.name for e in entries if e.is_file())
+        except OSError:  # pragma: no cover - the folder vanished mid-run
+            return
+        if others:
+            LOG.warning(
+                "no files in %s match %r (%d other file(s), e.g. %s); set --pattern to match them",
+                self.watch_dir,
+                self.pattern,
+                len(others),
+                others[0],
+            )
 
     def run(self, stop: threading.Event, poll_interval: float = 0.5) -> None:
         """Scan until ``stop`` is set.
