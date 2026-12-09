@@ -119,6 +119,17 @@ class FolderServer:
     failed: int = 0
     _seen: dict[Path, _Seen] = field(default_factory=dict, repr=False)
     _done: set[Path] = field(default_factory=set, repr=False)
+    _ignored: set[Path] = field(default_factory=set, repr=False)
+
+    def ignore(self, path: Path) -> None:
+        """Never pick up ``path``, e.g. an output file written into the watched folder.
+
+        Output names keep the input's stem, so they match the watch pattern
+        too; without this, writing output into the watched folder would feed
+        the server its own XML. Paths are compared resolved, so ``out/x`` and
+        ``/abs/out/x`` are the same file.
+        """
+        self._ignored.add(path.resolve())
 
     def scan_once(self) -> int:
         """Look at the folder once and handle every settled file.
@@ -131,6 +142,8 @@ class FolderServer:
         current: dict[Path, _Seen] = {}
         for path in sorted(self.watch_dir.glob(self.pattern)):
             if not path.is_file() or path in self._done:
+                continue
+            if self._ignored and path.resolve() in self._ignored:
                 continue
             try:
                 stat = path.stat()

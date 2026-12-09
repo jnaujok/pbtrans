@@ -163,7 +163,7 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None, stderr
     """
     out = stdout or sys.stdout
     err = stderr or sys.stderr
-    args = build_parser().parse_args(argv)
+    args = build_parser().parse_args(_default_to_convert(sys.argv[1:] if argv is None else argv))
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s: %(message)s", stream=err
     )
@@ -195,6 +195,32 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None, stderr
         print(f"error: {exc}", file=err)
         return EXIT_ERROR
     return EXIT_ERROR  # pragma: no cover - argparse enforces a command.
+
+
+#: Subcommand names, and top-level options that may come before one.
+COMMANDS = frozenset({"convert", "list-messages", "show-uci"})
+TOP_LEVEL_OPTIONS = frozenset({"-h", "--help", "--version", "-v", "--verbose"})
+
+
+def _default_to_convert(argv: Sequence[str]) -> list[str]:
+    """Insert ``convert`` when the user left the subcommand out.
+
+    ``convert`` is what people run nearly every time, so ``pbtrans --server DIR
+    -o OUT ...`` should just work. Without this, argparse took the first
+    unknown word (often a path) as the subcommand and failed with "invalid
+    choice", which read as if the path itself were wrong.
+
+    Top-level options (``-v``, ``--help``, ``--version``) are left in front;
+    an empty command line is left alone so argparse still prints usage.
+    """
+    args = list(argv)
+    for position, token in enumerate(args):
+        if token in TOP_LEVEL_OPTIONS:
+            continue
+        if token not in COMMANDS:
+            args.insert(position, "convert")
+        break
+    return args
 
 
 def _load_index(xsd: str | None) -> SchemaIndex:
@@ -316,6 +342,8 @@ def _serve(
     def write_results(path: Path, results: Sequence[ConversionResult]) -> None:
         for number, result in enumerate(results, start=1):
             target = output_path_for(args.output, path, number, result.uci_name, 2) if args.output else None
+            if target is not None:
+                server.ignore(target)  # in case -o is the watched folder itself
             _write(result.to_xml(pretty=pretty), target, out, err)
 
     def publish_results(path: Path, results: Sequence[ConversionResult]) -> None:

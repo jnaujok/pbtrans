@@ -131,10 +131,14 @@ pbtrans list-messages -p SCHEMA [-I DIR]
 pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
 ```
 
+* `convert` is the default command, so `pbtrans --server DIR -o OUT ...` is the same as
+  `pbtrans convert --server DIR -o OUT ...`. Quote paths that contain spaces, such as
+  Windows folders under `/mnt/c` in WSL.
 * `-p` takes `.proto` files or descriptor sets (`.binpb`, `.desc`, `.protoset`, `.pb`).
 * `-f auto` picks text or binary from the file suffix, then by sniffing the bytes. Use
   `delimited` for a stream of varint-length-prefixed messages.
-* `-o` writes a single `.xml` file, or a directory with one file per payload.
+* `-o` writes a single `.xml` file, or a directory with one file per payload. The
+  directory may already exist, and it is created if it doesn't.
 * `--salvage` converts what arrived of a truncated binary message (for example one cut off
   by a UDP datagram limit). Complete fields are kept, the cut-off tail is dropped, and the
   result carries a warning naming what was lost.
@@ -154,7 +158,8 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
   `DIR/failed/`, so a restart never converts anything twice. Use `--keep` to leave
   them in place.
 * Output goes to stdout, or to one file per message in `-o OUTDIR`. If the output
-  can't be written, the file stays in the folder and is retried.
+  can't be written, the file stays in the folder and is retried. `OUTDIR` can be the
+  watched folder itself; the server never picks up its own output.
 
 ### Terminal interface
 
