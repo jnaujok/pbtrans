@@ -75,6 +75,7 @@ class TestConvert:
         assert text(root, "MessageHeader/SystemID/UUID") == UUID.upper()
         assert text(root, "MessageHeader/SystemID/DescriptiveLabel") == "Demo"
         assert text(root, "MessageHeader/Timestamp") == "2026-05-06T00:00:00Z"
+        assert result.timestamp == "2026-05-06T00:00:00Z"
         assert text(root, "MessageHeader/SchemaVersion") == "001.0.TEST"
         assert text(root, "MessageData/PositionReportData/SystemID/UUID") == UUID.upper()
         assert text(root, "MessageData/PositionReportData/State") == "GPS"
@@ -90,6 +91,7 @@ class TestConvert:
         result = converter.convert(position())
         assert "MessageHeader/SystemID: required element missing" in result.warnings
         assert "MessageHeader/Timestamp: required value missing" in result.warnings
+        assert result.timestamp is None
 
     def test_strict_mode_raises(self, mini_index: SchemaIndex) -> None:
         config = make_config(conversion={"strict": True})

@@ -202,7 +202,9 @@ class ServerApp(App[None]):
 
     def on_mount(self) -> None:
         """Set up tables, attach logging and start the server thread."""
-        self.query_one("#recent", DataTable).add_columns("Time", "File", "Status", "Messages", "Sent to")
+        self.query_one("#recent", DataTable).add_columns(
+            "Time", "Message time (UTC)", "File", "Status", "Messages", "Sent to"
+        )
         self.query_one("#totals", DataTable).add_columns("UCI message", "Count")
         if self.links is not None:
             table = self.query_one("#links", DataTable)
@@ -296,7 +298,8 @@ class ServerApp(App[None]):
             sent = event.error or "-"
         table = self.query_one("#recent", DataTable)
         status = Text(event.kind, style=_KIND_STYLE.get(event.kind, ""))
-        table.add_row(datetime.now().strftime("%H:%M:%S"), event.path.name, status, names, sent)
+        stamps = ", ".join(dict.fromkeys(_short_timestamp(r.timestamp) for r in event.results if r.timestamp)) or "-"
+        table.add_row(datetime.now().strftime("%H:%M:%S"), stamps, event.path.name, status, names, sent)
         # Newest last, like a log; keep the table bounded and the newest row in view.
         while table.row_count > MAX_ROWS:
             table.remove_row(table.ordered_rows[0].key)
@@ -392,3 +395,19 @@ def _age_text(seconds: float) -> Text:
     style = "red" if seconds >= LOST_AFTER else "yellow" if seconds >= STALE_AFTER else "green"
     label = f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.0f} min"
     return Text(label, style=style)
+
+
+def _short_timestamp(stamp: str | None) -> str:
+    """``2030-01-02T03:04:05.123456789Z`` -> ``2030-01-02 03:04:05.123``.
+
+    UCI timestamps are UTC with up to nanoseconds; milliseconds are plenty on
+    screen. Anything that doesn't look like that is shown as it is.
+    """
+    if not stamp:
+        return "-"
+    date, sep, time_part = stamp.partition("T")
+    if not sep:
+        return stamp
+    time_part = time_part.removesuffix("Z")
+    whole, dot, fraction = time_part.partition(".")
+    return f"{date} {whole}{dot}{fraction[:3]}" if dot else f"{date} {whole}"
