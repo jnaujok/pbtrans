@@ -31,6 +31,7 @@ import fnmatch
 import logging
 import os
 import threading
+import time as _time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,10 @@ LOG = logging.getLogger(__name__)
 DEFAULT_PATTERN = "*PROTOBUF*"
 #: Sub-folders (of the watched folder) that converted and failed files move to.
 PROCESSED_DIR, FAILED_DIR = "processed", "failed"
+
+#: During the first look at a folder, log progress this often (seconds), so a
+#: big backlog on a slow mount does not look like a hang.
+PROGRESS_EVERY = 5.0
 
 #: Receives one converted file: its path and the results converted from it.
 Sink = Callable[[Path, Sequence[ConversionResult]], None]
@@ -152,11 +157,20 @@ class FolderServer:
         handled = 0
         now = self.clock()
         current: dict[Path, _Seen] = {}
+        first = self.scans == 0
+        if first:
+            LOG.info("reading %s for %s ...", self.watch_dir, self.pattern)
         candidates = self._list_candidates()
         self.pending = len(candidates)
-        for path in candidates:
+        if first and candidates:
+            LOG.info("checking %s matching file(s) ...", f"{len(candidates):,}")
+        next_report = _time.monotonic() + PROGRESS_EVERY
+        for checked, path in enumerate(candidates):
             if stop is not None and stop.is_set():
                 break
+            if first and _time.monotonic() >= next_report:
+                LOG.info("checked %s of %s file(s)", f"{checked:,}", f"{len(candidates):,}")
+                next_report += PROGRESS_EVERY
             try:
                 stat = path.stat()
             except FileNotFoundError:  # removed between listing and stat
@@ -203,14 +217,20 @@ class FolderServer:
     def _report_first_scan(self, matched: int) -> None:
         """Say what the first look found; explain an empty match."""
         if matched:
-            LOG.info("found %d matching file(s) in %s", matched, self.watch_dir)
+            LOG.info(
+                "found %s matching file(s) in %s; converting them once they are unchanged on the next look",
+                f"{matched:,}",
+                self.watch_dir,
+            )
             return
         try:
             with os.scandir(self.watch_dir) as entries:
                 others = sorted(e.name for e in entries if e.is_file())
         except OSError:  # pragma: no cover - the folder vanished mid-run
             return
-        if others:
+        if not others:
+            LOG.info("%s is empty; waiting for files", self.watch_dir)
+        else:
             LOG.warning(
                 "no files in %s match %r (%d other file(s), e.g. %s); set --pattern to match them",
                 self.watch_dir,

@@ -174,12 +174,38 @@ class TestScanOnce:
             server.scan_once()
         assert "found 1 matching file(s)" in caplog.text
 
-    def test_empty_folder_says_nothing(
+    def test_empty_folder_says_waiting(
         self, pipeline: Pipeline, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
     ) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        with caplog.at_level(logging.INFO, logger="pbtrans.server"):
+            server.scan_once()
+            server.scan_once()  # later scans are quiet
+        assert [r.getMessage() for r in caplog.records] == [
+            f"reading {tmp_path} for *PROTOBUF* ...",
+            f"{tmp_path} is empty; waiting for files",
+        ]
+        assert all(r.levelno == logging.INFO for r in caplog.records)
+
+    @pytest.fixture
+    def report_every_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from pbtrans import server as server_module
+
+        monkeypatch.setattr(server_module, "PROGRESS_EVERY", 0.0)
+
+    @pytest.mark.usefixtures("report_every_file")
+    def test_first_scan_logs_progress(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        text = (data_dir / "position.txtpb").read_text()
+        for n in range(3):
+            drop(tmp_path, clock, text, name=f"m-PROTOBUF-{n}.txtpb")
         with caplog.at_level(logging.INFO, logger="pbtrans.server"):
             make_server(pipeline, tmp_path, clock).scan_once()
-        assert caplog.records == []
+        messages = [r.getMessage() for r in caplog.records]
+        assert messages[1] == "checking 3 matching file(s) ..."
+        assert "checked 2 of 3 file(s)" in messages
+        assert messages[-1].startswith(f"found 3 matching file(s) in {tmp_path}; converting them")
 
     def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
         sink = Recorder()

@@ -159,7 +159,8 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
   Files already in the folder are picked up too. If nothing matches, a warning names
   one of the files that is there, so a wrong pattern is easy to spot.
 * A large backlog takes a while on slow mounts (such as a Windows drive under WSL). The
-  `--tui` status bar shows how many matching files are queued.
+  `--tui` status bar shows how many matching files are queued, and the log panel at
+  the bottom reports progress from the start (reading the folder, files checked so far).
 * A file is read once its size and timestamp stop changing for `--settle` seconds, so
   half-written files are never read.
 * Converted files move to `DIR/processed/` and files that fail to convert move to
