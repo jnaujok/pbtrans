@@ -1,15 +1,16 @@
 # Mapping config for the live test feed (examples/feed.proto) to A-GRA 6.0a UCI.
 #
+#   cp examples/UCI_LinkMeasurements_mock.xsd agra/   # next to the A-GRA 6.0a XSDs
 #   pbtrans --server DIR -p examples/feed.proto -c examples/feed.toml \
-#           --xsd A-GRA_MessageDefinitions_v6_0_a.xsd --kafka --tui
+#           --xsd agra/UCI_LinkMeasurements_mock.xsd --kafka --tui
 #
-# LinkMeasurements has no A-GRA 6.0a element; without a schema that defines
-# it those files fail to convert (it is not published to Kafka either way).
+# LinkMeasurements is not in A-GRA 6.0a. The mock schema adds it on top of the
+# full 6.0a definitions; with the plain 6.0a XSD those files fail to convert.
 [envelope]
 message = "Envelope"
 
 [messages.LinkMeasurements]
-uci = "LinkMeasurements"   # not in A-GRA 6.0a: needs a schema that defines it
+uci = "LinkMeasurements"   # defined by examples/UCI_LinkMeasurements_mock.xsd
 
 [messages.LinkMeasurements.fields]
 "MessageData/NeighborMeasurement" = "message"
