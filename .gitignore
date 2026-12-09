@@ -10,3 +10,6 @@ coverage.xml
 .ruff_cache/
 *.egg-info/
 poetry.toml
+
+# Real (non-public) schemas, payloads and mappings. Never commit.
+private/
