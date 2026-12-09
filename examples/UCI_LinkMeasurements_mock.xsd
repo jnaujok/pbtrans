@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  MOCK UCI definition of LinkMeasurements (proposed, not part of A-GRA 6.0a).
+  Drafted from the structure of the feed (examples/feed.proto), following A-GRA
+  conventions: <Name>MT extends uci:MessageType, MessageData of type <Name>MDT,
+  IDs as uci:SystemID_Type, times as uci:DateTimeType, PascalCase names,
+  covariance elements named like PositionPositionCovariance (PnPn...).
+
+  This file includes the A-GRA 6.0a message definitions, so pointing pbtrans
+  at it gives the full 6.0a schema plus LinkMeasurements. Copy it into the
+  folder that holds A-GRA_MessageDefinitions_v6_0_a.xsd (and its security
+  markings file), then give pbtrans that copy as its schema (the xsd option).
+
+  Units (assumed from the data, to be confirmed):
+    TimeOfFlight, ClockOffset: seconds; TimeOfFlightRate: seconds/second;
+    TimeSkewRatio: dimensionless; Azimuth/Elevation: radians (the feed sends
+    unwrapped radians; pbtrans wraps azimuth); rates: radians/second; AverageSNR: decibels.
+-->
+<xs:schema xmlns:uci="https://www.vdl.afrl.af.mil/programs/oam" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="https://www.vdl.afrl.af.mil/programs/oam" elementFormDefault="qualified"
+           attributeFormDefault="unqualified" version="006.0.ASK">
+	<xs:include schemaLocation="A-GRA_MessageDefinitions_v6_0_a.xsd"/>
+
+	<xs:element name="LinkMeasurements" type="uci:LinkMeasurementsMT">
+		<xs:annotation>
+			<xs:documentation>MOCK. This message reports link-derived ranging and bearing measurements (time of flight, clock offset, angle of arrival) from the ownship to each neighbor node, with their covariances and link quality metrics.</xs:documentation>
+		</xs:annotation>
+	</xs:element>
+
+	<xs:complexType name="LinkMeasurementsMT">
+		<xs:complexContent>
+			<xs:extension base="uci:MessageType">
+				<xs:sequence>
+					<xs:element name="MessageData" type="uci:LinkMeasurementsMDT"/>
+				</xs:sequence>
+			</xs:extension>
+		</xs:complexContent>
+	</xs:complexType>
+
+	<xs:complexType name="LinkMeasurementsMDT">
+		<xs:sequence>
+			<xs:element name="OwnshipID" type="uci:SystemID_Type">
+				<xs:annotation><xs:documentation>The System making the measurements.</xs:documentation></xs:annotation>
+			</xs:element>
+			<xs:element name="ReferenceTimestamp" type="uci:DateTimeType">
+				<xs:annotation><xs:documentation>The time to which all measurements in this message are referenced.</xs:documentation></xs:annotation>
+			</xs:element>
+			<xs:element name="NeighborMeasurement" type="uci:LinkNeighborMeasurementType" maxOccurs="unbounded">
+				<xs:annotation><xs:documentation>Measurements of one neighbor node.</xs:documentation></xs:annotation>
+			</xs:element>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkNeighborMeasurementType">
+		<xs:sequence>
+			<xs:element name="NeighborID" type="uci:SystemID_Type"/>
+			<xs:element name="Measurement" type="uci:LinkMeasurementType"/>
+			<xs:element name="Covariance" type="uci:LinkMeasurementCovarianceType" minOccurs="0"/>
+			<xs:element name="Metrics" type="uci:LinkMeasurementMetricsType" minOccurs="0"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkMeasurementType">
+		<xs:sequence>
+			<xs:element name="Time" type="uci:LinkTimeMeasurementType" minOccurs="0"/>
+			<xs:element name="Angle" type="uci:LinkAngleMeasurementType" minOccurs="0"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkTimeMeasurementType">
+		<xs:sequence>
+			<xs:element name="TimeOfFlight" type="xs:double"/>
+			<xs:element name="TimeOfFlightRate" type="xs:double" minOccurs="0"/>
+			<xs:element name="ClockOffset" type="xs:double" minOccurs="0"/>
+			<xs:element name="TimeSkewRatio" type="xs:double" minOccurs="0"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkAngleMeasurementType">
+		<xs:sequence>
+			<xs:element name="Azimuth" type="uci:AngleType"/>
+			<xs:element name="Elevation" type="uci:AngleHalfType"/>
+			<xs:element name="AzimuthRate" type="uci:AngleRateType" minOccurs="0"/>
+			<xs:element name="ElevationRate" type="uci:AngleRateType" minOccurs="0"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkMeasurementCovarianceType">
+		<xs:sequence>
+			<xs:element name="TimeCovariance" type="uci:LinkTimeCovarianceType" minOccurs="0"/>
+			<xs:element name="AngleCovariance" type="uci:LinkAngleCovarianceType" minOccurs="0"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkTimeCovarianceType">
+		<xs:annotation>
+			<xs:documentation>Upper triangle of the covariance of (TimeOfFlight, TimeOfFlightRate, ClockOffset, ClockOffsetRate): Tof, Tofr, Co, Cor.</xs:documentation>
+		</xs:annotation>
+		<xs:sequence>
+			<xs:element name="TofTof" type="xs:double"/>
+			<xs:element name="TofTofr" type="xs:double"/>
+			<xs:element name="TofCo" type="xs:double"/>
+			<xs:element name="TofCor" type="xs:double"/>
+			<xs:element name="TofrTofr" type="xs:double"/>
+			<xs:element name="TofrCo" type="xs:double"/>
+			<xs:element name="TofrCor" type="xs:double"/>
+			<xs:element name="CoCo" type="xs:double"/>
+			<xs:element name="CoCor" type="xs:double"/>
+			<xs:element name="CorCor" type="xs:double"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkAngleCovarianceType">
+		<xs:annotation>
+			<xs:documentation>Upper triangle of the covariance of (Azimuth, AzimuthRate, Elevation, ElevationRate): Az, Azr, El, Elr.</xs:documentation>
+		</xs:annotation>
+		<xs:sequence>
+			<xs:element name="AzAz" type="xs:double"/>
+			<xs:element name="AzAzr" type="xs:double"/>
+			<xs:element name="AzEl" type="xs:double"/>
+			<xs:element name="AzElr" type="xs:double"/>
+			<xs:element name="AzrAzr" type="xs:double"/>
+			<xs:element name="AzrEl" type="xs:double"/>
+			<xs:element name="AzrElr" type="xs:double"/>
+			<xs:element name="ElEl" type="xs:double"/>
+			<xs:element name="ElElr" type="xs:double"/>
+			<xs:element name="ElrElr" type="xs:double"/>
+		</xs:sequence>
+	</xs:complexType>
+
+	<xs:complexType name="LinkMeasurementMetricsType">
+		<xs:sequence>
+			<xs:element name="NumberNeighborTimestamps" type="xs:unsignedInt" minOccurs="0"/>
+			<xs:element name="NumberOwnshipTimestamps" type="xs:unsignedInt" minOccurs="0"/>
+			<xs:element name="AverageSNR" type="uci:DecibelType" minOccurs="0"/>
+		</xs:sequence>
+	</xs:complexType>
+</xs:schema>

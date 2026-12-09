@@ -101,6 +101,16 @@ PositionReportDetailed KinematicsError covariances the feed never sends (A-GRA 6
 requires them), recovers truncated binaries, keeps LinkMeasurements off Kafka and sets up
 the live link view.
 
+LinkMeasurements isn't part of A-GRA 6.0a. `examples/UCI_LinkMeasurements_mock.xsd` is
+a proposed definition that includes the full 6.0a schema and adds LinkMeasurements.
+Copy it into the folder with the A-GRA XSDs and pass the copy with `--xsd`:
+
+```bash
+cp examples/UCI_LinkMeasurements_mock.xsd agra/
+pbtrans --server /data/incoming -p examples/feed.proto -c examples/feed.toml \
+  --xsd agra/UCI_LinkMeasurements_mock.xsd --kafka --tui
+```
+
 Output (abridged):
 
 ```xml
