@@ -378,7 +378,7 @@ def _serve(
         server.run(stop, args.poll_interval)
     except KeyboardInterrupt:
         stop.set()
-    print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
+    _print_stop_summary(server, err)
     return EXIT_OK
 
 
@@ -427,7 +427,7 @@ def _run_tui(server: FolderServer, args: argparse.Namespace, publisher: Publishe
         print("warning: the server thread did not stop in time", file=err)
     if publisher is not None:
         publisher.close(SHUTDOWN_WAIT_SECONDS)
-    print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
+    _print_stop_summary(server, err)
     return EXIT_OK
 
 
@@ -448,6 +448,13 @@ class _LogStream:
 
     def flush(self) -> None:
         """Nothing is buffered beyond an unfinished line."""
+
+
+def _print_stop_summary(server: FolderServer, err: TextIO) -> None:
+    """Say what the run did, with warnings totalled by kind."""
+    print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
+    for line in server.warning_summary():
+        print(f"  warning: {line}", file=err)
 
 
 def _stop_on_sigterm(stop: threading.Event) -> None:

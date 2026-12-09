@@ -300,3 +300,20 @@ class TestLogPanel:
 
         run(app, scenario)
         assert (logger.level, logger.propagate) == before
+
+
+class TestWarningTotals:
+    def test_totals_tab_lists_warning_kinds(self, server: FolderServer, tmp_path: Path) -> None:
+        server.warning_counts.update({"PositionReport: Kinematics: required element missing": 57000})
+        app = ServerApp(server, poll_interval=60)
+
+        async def scenario(pilot: object) -> None:
+            app.record_event(ServerEvent("converted", tmp_path / "x", [result()]))
+            await pilot.pause()  # type: ignore[attr-defined]
+            table = app.query_one("#totals", DataTable)
+            rows = [table.get_row_at(i) for i in range(table.row_count)]
+            assert rows[0] == ["PositionReport", 1]
+            assert str(rows[1][0]) == "⚠ PositionReport: Kinematics: required element missing"
+            assert rows[1][1] == 57000
+
+        run(app, scenario)

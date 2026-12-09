@@ -161,6 +161,9 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
 * A large backlog takes a while on slow mounts (such as a Windows drive under WSL). The
   `--tui` status bar shows how many matching files are queued, and the log panel at
   the bottom reports progress from the start (reading the folder, files checked so far).
+* Each kind of conversion warning (for example a required element the feed never sends)
+  is logged once, the first time it happens; repeats are only counted. The counts are
+  on the `--tui` Totals tab and in the summary printed when the server stops.
 * A file is read once its size and timestamp stop changing for `--settle` seconds, so
   half-written files are never read.
 * Converted files move to `DIR/processed/` and files that fail to convert move to

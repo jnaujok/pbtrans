@@ -353,6 +353,9 @@ class ServerApp(App[None]):
         table.clear()
         for name, count in sorted(self.totals.per_message.items()):
             table.add_row(name, count)
+        # Warnings by kind: each is logged once, so the counts live here.
+        for kind, count in self.server.warning_counts.most_common():
+            table.add_row(Text(f"⚠ {kind}", style="yellow"), count)
 
     def _refresh_status(self) -> None:
         state = "PAUSED" if self.paused else "watching"
