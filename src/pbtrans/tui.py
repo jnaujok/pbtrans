@@ -214,6 +214,7 @@ class ServerApp(App[None]):
             self.set_interval(1.0, self._refresh_link_ages)
         logging.getLogger("pbtrans").addHandler(self._log_handler)
         self._refresh_status()
+        self.set_interval(0.5, self._refresh_status)  # backlog moves between events too
         self.finished.clear()
         self.run_worker(self._serve, thread=True, exclusive=True, name="server")
 
@@ -338,7 +339,16 @@ class ServerApp(App[None]):
         if self.output:
             parts.append(self.output)
         parts.append(self.totals.summary())
-        self.query_one("#status", Static).update(" │ ".join(parts))
+        parts.append(self._backlog_text())
+        for status in self.query("#status").results(Static):  # gone while closing
+            status.update(" │ ".join(parts))
+
+    def _backlog_text(self) -> str:
+        """What is waiting: a first look at a big folder can take a while."""
+        server = self.server
+        if server.scans == 0:
+            return f"looking at the folder… {server.pending:,} matching" if server.pending else "looking at the folder…"
+        return f"{server.pending:,} queued"
 
     # --------------------------------------------------------- actions
 

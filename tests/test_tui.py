@@ -273,3 +273,13 @@ class TestQuit:
 
     def test_finished_is_set_when_never_started(self, server: FolderServer) -> None:
         assert ServerApp(server).finished.is_set()
+
+
+class TestBacklogStatus:
+    def test_status_shows_first_look_then_queue(self, server: FolderServer) -> None:
+        app = ServerApp(server, poll_interval=60)
+        assert app._backlog_text() == "looking at the folder…"
+        server.pending = 57000
+        assert app._backlog_text() == "looking at the folder… 57,000 matching"
+        server.scans = 1
+        assert app._backlog_text() == "57,000 queued"

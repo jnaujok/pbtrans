@@ -113,6 +113,74 @@ class TestScanOnce:
         assert server.scan_once(stop) == 1
         assert [name for name, _ in sink.calls] == ["m-PROTOBUF-0.txtpb"]
 
+    def test_backlog_and_case_insensitive_pattern(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink], archive=False)
+        text = (data_dir / "position.txtpb").read_text()
+        for name in ("a-PROTOBUF-1.txtpb", "b-protobuf-2.txtpb", "other.txt"):
+            drop(tmp_path, clock, text, name=name)
+        (tmp_path / "dir-PROTOBUF").mkdir()  # matching folders are not files
+        assert server.scan_once() == 0
+        assert (server.scans, server.pending) == (1, 2)  # first look: both still waiting
+        assert server.scan_once() == 2
+        assert server.pending == 0
+        assert [name for name, _ in sink.calls] == ["a-PROTOBUF-1.txtpb", "b-protobuf-2.txtpb"]
+
+    def test_vanished_file_leaves_backlog(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        path = drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        real_list = server._list_candidates
+
+        def list_then_delete() -> list[Path]:
+            found = real_list()
+            path.unlink()  # gone between listing and stat
+            return found
+
+        monkeypatch.setattr(server, "_list_candidates", list_then_delete)
+        assert server.scan_once() == 0
+        assert server.pending == 0
+
+    def test_entry_errors_are_skipped(self, pipeline: Pipeline, tmp_path: Path, clock: Clock) -> None:
+        import os
+
+        server = make_server(pipeline, tmp_path, clock)
+        (tmp_path / "m-PROTOBUF-1.txtpb").symlink_to(tmp_path / "missing")  # dangling: not a file
+        assert server._list_candidates() == []
+        assert os.path.lexists(tmp_path / "m-PROTOBUF-1.txtpb")
+
+    def test_first_scan_explains_empty_match(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        (tmp_path / "feed-0001.bin").write_text("x")
+        server = make_server(pipeline, tmp_path, clock)
+        with caplog.at_level(logging.INFO, logger="pbtrans.server"):
+            server.scan_once()
+            server.scan_once()  # said once, not every scan
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "match '*PROTOBUF*'" in warnings[0]
+        assert "1 other file(s), e.g. feed-0001.bin" in warnings[0]
+
+    def test_first_scan_reports_count(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        drop(tmp_path, clock, (data_dir / "position.txtpb").read_text())
+        server = make_server(pipeline, tmp_path, clock)
+        with caplog.at_level(logging.INFO, logger="pbtrans.server"):
+            server.scan_once()
+        assert "found 1 matching file(s)" in caplog.text
+
+    def test_empty_folder_says_nothing(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="pbtrans.server"):
+            make_server(pipeline, tmp_path, clock).scan_once()
+        assert caplog.records == []
+
     def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
         sink = Recorder()
         server = make_server(pipeline, tmp_path, clock, sinks=[sink])
