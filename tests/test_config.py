@@ -1,0 +1,128 @@
+"""Tests for pbtrans.config."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from pbtrans.config import ConfigError, Transform, config_from_dict, load_config, merge_dicts
+
+
+class TestMergeDicts:
+    def test_recursive_override(self) -> None:
+        base = {"a": 1, "t": {"x": 1, "y": 2}}
+        override = {"t": {"y": 3, "z": 4}, "b": 2}
+        assert merge_dicts(base, override) == {"a": 1, "b": 2, "t": {"x": 1, "y": 3, "z": 4}}
+
+    def test_inputs_not_mutated(self) -> None:
+        base = {"t": {"x": 1}}
+        merge_dicts(base, {"t": {"x": 2}})
+        assert base == {"t": {"x": 1}}
+
+    def test_non_dict_replaces_dict(self) -> None:
+        assert merge_dicts({"t": {"x": 1}}, {"t": 5}) == {"t": 5}
+
+
+class TestLoadConfig:
+    def test_builtin_defaults(self) -> None:
+        config = load_config()
+        assert config.mapping_for("PositionReportDetailed").uci == "PositionReportDetailed"
+        assert config.mapping_for("LinkMeasurements").uci == "CommTerminalActivity"
+        assert config.defaults["MessageHeader/Mode"] == "LIVE"
+        assert config.conversion.passthrough is True
+
+    def test_user_file_merged(self, tmp_path: Path) -> None:
+        path = tmp_path / "c.toml"
+        path.write_text(
+            '[envelope]\nmessage = "pkg.Envelope"\npayload_field = "payload"\n'
+            '[messages.LinkMeasurements]\nuci = "GatewayActivity"\n'
+            '[defaults]\n"MessageHeader/Mode" = "SIMULATION"\n'
+            "[conversion]\nstrict = true\n"
+        )
+        config = load_config(path)
+        assert config.envelope_message == "pkg.Envelope"
+        assert config.payload_field == "payload"
+        assert config.mapping_for("LinkMeasurements").uci == "GatewayActivity"
+        assert config.mapping_for("PositionReportDetailed") is not None  # default kept
+        assert config.defaults["MessageHeader/Mode"] == "SIMULATION"
+        assert config.defaults["SecurityInformation/Classification"] == "U"
+        assert config.conversion.strict is True
+
+    def test_without_defaults(self, tmp_path: Path) -> None:
+        path = tmp_path / "c.toml"
+        path.write_text("")
+        config = load_config(path, use_defaults=False)
+        assert config.messages == {}
+
+    def test_invalid_toml(self, tmp_path: Path) -> None:
+        path = tmp_path / "c.toml"
+        path.write_text("[[[")
+        with pytest.raises(ConfigError, match="invalid TOML"):
+            load_config(path)
+
+    def test_missing_file(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            load_config(tmp_path / "missing.toml")
+
+
+class TestConfigFromDict:
+    def test_full_message_mapping(self) -> None:
+        config = config_from_dict(
+            {
+                "messages": {
+                    "pkg.Pos": {
+                        "uci": "PositionReport",
+                        "fields": {"A/B": "b"},
+                        "defaults": {"A/C": 1},
+                        "transforms": {"A/D": {"scale": 2, "offset": "1.5"}, "A/E": {"offset": 3}},
+                        "enums": {"X": "Y"},
+                    }
+                },
+                "aliases": {"Speed": "spd"},
+                "enums": {"G": "H"},
+                "conversion": {"epoch_unit": "ms", "passthrough": False, "pretty": False},
+            }
+        )
+        mapping = config.mapping_for("pkg.Pos")
+        assert mapping.fields == {"A/B": "b"}
+        assert mapping.defaults == {"A/C": 1}
+        assert mapping.transforms == {"A/D": Transform(2.0, 1.5), "A/E": Transform(None, 3.0)}
+        assert mapping.enums == {"X": "Y"}
+        assert config.aliases == {"Speed": "spd"}
+        assert config.enums == {"G": "H"}
+        assert config.conversion.epoch_unit == "ms"
+        assert config.conversion.passthrough is False
+        assert config.conversion.pretty is False
+
+    @pytest.mark.parametrize(
+        ("data", "message"),
+        [
+            ({"bogus": {}}, "unknown configuration section"),
+            ({"conversion": {"colour": 1}}, "unknown conversion option"),
+            ({"messages": {"M": {}}}, "must be a table with a 'uci' key"),
+            ({"messages": {"M": "x"}}, "must be a table with a 'uci' key"),
+            ({"aliases": {"a": 1}}, "aliases must be a table of strings"),
+            ({"aliases": []}, "aliases must be a table of strings"),
+            ({"defaults": []}, "defaults must be a table"),
+            ({"messages": {"M": {"uci": "U", "transforms": []}}}, "transforms must be a table"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"factor": 2}}}}}, "'scale' and/or 'offset'"),
+            ({"messages": {"M": {"uci": "U", "transforms": {"p": {"scale": "big"}}}}}, "must be numbers"),
+        ],
+    )
+    def test_validation(self, data: dict[str, object], message: str) -> None:
+        with pytest.raises(ConfigError, match=message):
+            config_from_dict(data)
+
+
+class TestMappingFor:
+    def test_lookup_variants(self) -> None:
+        config = config_from_dict({"messages": {"LinkMeasurements": {"uci": "X"}}})
+        assert config.mapping_for("LinkMeasurements") is not None
+        assert config.mapping_for("pkg.v1.LinkMeasurements") is not None
+        assert config.mapping_for("link_measurements") is not None
+        assert config.mapping_for("Other") is None
+
+    def test_full_name_key(self) -> None:
+        config = config_from_dict({"messages": {"pkg.LinkMeasurements": {"uci": "X"}}})
+        assert config.mapping_for("pkg.LinkMeasurements") is not None

@@ -1,0 +1,7 @@
+syntax = "proto3";
+package common.v1;
+
+message Id {
+  string uuid = 1;
+  string descriptive_label = 2;
+}

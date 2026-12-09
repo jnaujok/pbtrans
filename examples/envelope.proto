@@ -1,0 +1,103 @@
+// Example envelope schema for pbtrans. It is illustrative only: it mimics the
+// shape of a real feed (one envelope, a oneof of payloads, snake_case names)
+// so the converter's tolerant matching can be demonstrated end to end.
+syntax = "proto3";
+
+package example.uci.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Id {
+  string uuid = 1;               // 32 hex digits or a dashed UUID string
+  string descriptive_label = 2;
+}
+
+message MessageHeader {
+  Id system_id = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  string schema_version = 3;
+}
+
+enum NavigationSolutionState {
+  NAVIGATION_SOLUTION_STATE_UNSPECIFIED = 0;
+  NAVIGATION_SOLUTION_STATE_GPS = 1;
+  NAVIGATION_SOLUTION_STATE_BLENDED = 2;
+  NAVIGATION_SOLUTION_STATE_FREE_INERTIAL = 3;
+}
+
+message AbsolutePoint {
+  double latitude = 1;    // radians
+  double longitude = 2;   // radians
+  double altitude = 3;    // meters
+  google.protobuf.Timestamp timestamp = 4;
+}
+
+message Velocity {
+  double north_speed = 1;
+  double east_speed = 2;
+  double down_speed = 3;
+}
+
+message Kinematics {
+  AbsolutePoint absolute_point = 1;   // UCI nests this under Position (a choice)
+  Velocity velocity = 2;
+}
+
+message Covariance3 {
+  double pn_pn = 1; double pn_pe = 2; double pe_pe = 3;
+}
+
+message KinematicsError {
+  Covariance3 position_position_covariance = 1;
+  message PV { double pn_vn = 1; double pn_ve = 2; double pe_vn = 3; double pe_ve = 4; }
+  PV position_velocity_covariance = 2;
+  message VV { double vn_vn = 1; double vn_ve = 2; double ve_ve = 3; }
+  VV velocity_velocity_covariance = 3;
+}
+
+message PositionReportData {
+  string system_id = 1;   // bare UUID; UCI wraps it in PositionSource/SystemID/UUID
+  NavigationSolutionState navigation_solution_state = 2;
+  Kinematics kinematics = 3;
+  KinematicsError kinematics_error = 4;
+}
+
+message PositionReportDetailed {
+  repeated PositionReportData position_report_data = 1;
+}
+
+message LinkStatistics {
+  double carrier_to_noise_ratio = 1;
+  double signal_to_noise_ratio = 2;
+  double message_error_rate = 3;
+  double bit_error_rate = 4;
+  double tx_latency_seconds = 5;
+  double rx_latency_seconds = 6;
+}
+
+enum ActivityState {
+  ACTIVITY_STATE_UNSPECIFIED = 0;
+  ACTIVITY_STATE_ENABLED = 1;
+  ACTIVITY_STATE_ACTIVE_UNCONSTRAINED = 2;
+  ACTIVITY_STATE_COMPLETED = 3;
+}
+
+// Converts to UCI CommTerminalActivity. Its fields sit at different depths
+// in UCI (MessageData/SubsystemID, MessageData/Activity/...), which the
+// converter's pass-through handles without extra configuration.
+message LinkMeasurements {
+  string subsystem_id = 1;
+  string activity_id = 2;
+  repeated string capability_id = 3;
+  bool interactive = 4;
+  ActivityState activity_state = 5;
+  LinkStatistics link_statistics = 6;
+}
+
+message Envelope {
+  MessageHeader message_header = 1;
+  oneof payload {
+    PositionReportDetailed position_report_detailed = 10;
+    LinkMeasurements link_measurements = 11;
+  }
+}

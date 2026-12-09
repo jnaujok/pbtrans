@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Included by mini_uci.xsd under the slightly wrong name mini_security_v1.xsd,
+     reproducing the upstream A-GRA 6.0a packaging mistake. -->
+<xs:schema xmlns:uci="urn:test:uci" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="urn:test:uci" elementFormDefault="qualified">
+  <xs:complexType name="SecurityInformationType">
+    <xs:sequence>
+      <xs:element name="Classification" type="uci:ClassificationEnum"/>
+      <xs:element name="OwnerProducer" type="uci:OwnerProducerChoiceType" maxOccurs="3"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="OwnerProducerChoiceType">
+    <xs:choice>
+      <xs:element name="GovernmentIdentifier" type="uci:OwnerProducerEnum"/>
+      <xs:element name="NATO_SpecialWord" type="xs:string"/>
+    </xs:choice>
+  </xs:complexType>
+  <xs:simpleType name="ClassificationEnum">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="U"/>
+      <xs:enumeration value="C"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="OwnerProducerEnum">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="USA"/>
+      <xs:enumeration value="GBR"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

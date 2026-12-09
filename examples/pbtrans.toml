@@ -1,0 +1,13 @@
+# Example mapping config for examples/envelope.proto. Only differences from the
+# built-in defaults are needed. Run:
+#   pbtrans convert -p examples/envelope.proto -c examples/pbtrans.toml examples/*.txtpb
+
+[envelope]
+message = "example.uci.v1.Envelope"
+
+# Field names that don't match the XSD even loosely. Keys are XSD paths below
+# the UCI message root (see `pbtrans show-uci CommTerminalActivity`); values
+# are protobuf field names relative to the message matched at the parent path.
+[messages.LinkMeasurements.fields]
+"MessageData/Activity/LinkStatistics/TxLatency" = "tx_latency_seconds"
+"MessageData/Activity/LinkStatistics/RxLatency" = "rx_latency_seconds"

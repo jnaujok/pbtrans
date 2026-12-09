@@ -1,0 +1,274 @@
+"""Mapping configuration: how protobuf messages and fields line up with UCI XML.
+
+Automatic name matching (see :mod:`pbtrans.naming`) handles most fields, but
+real schemas always have a few that need a human decision: a field called
+``snr_db`` that belongs in ``SignalToNoiseRatio``, a latitude sent in degrees
+when UCI wants radians, a security marking the sender never transmits. Those
+decisions live in a TOML file, never in code, so they can be reviewed and
+changed without a release.
+
+The built-in defaults (``default_config.toml`` in this package) are always
+loaded first; a user file is merged on top, so it only needs the differences.
+
+Example user file::
+
+    [envelope]
+    message = "acme.uci.Envelope"
+
+    [messages.LinkMeasurements]
+    uci = "CommTerminalActivity"
+
+    [messages.LinkMeasurements.fields]
+    "MessageData/Activity/LinkStatistics/SignalToNoiseRatio" = "snr_db"
+
+    [messages.PositionReportDetailed.transforms]
+    "MessageData/PositionReportData/Kinematics/Position/AbsolutePoint/Latitude" = { scale = 0.017453292519943295 }
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+from .naming import canonical_key
+
+__all__ = [
+    "ConfigError",
+    "Conversion",
+    "MappingConfig",
+    "MessageMapping",
+    "Transform",
+    "load_config",
+    "merge_dicts",
+]
+
+
+class ConfigError(ValueError):
+    """Raised for malformed configuration files."""
+
+
+@dataclass(frozen=True, slots=True)
+class Transform:
+    """A numeric transform applied before formatting: ``value * scale + offset``."""
+
+    scale: float | None = None
+    offset: float | None = None
+
+
+@dataclass(slots=True)
+class MessageMapping:
+    """How one protobuf payload message becomes one UCI message.
+
+    Attributes:
+        proto: The protobuf message name this mapping applies to.
+        uci: The UCI global element (message) name to produce.
+        fields: XSD path -> protobuf field path overrides (dotted, relative to
+            the proto message that matched the XSD parent element).
+        defaults: XSD path -> literal value used when the payload has no data.
+        transforms: XSD path -> numeric transform.
+        enums: Protobuf enum value name -> XSD enumeration value.
+    """
+
+    proto: str
+    uci: str
+    fields: dict[str, str] = field(default_factory=dict)
+    defaults: dict[str, Any] = field(default_factory=dict)
+    transforms: dict[str, Transform] = field(default_factory=dict)
+    enums: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class Conversion:
+    """Global conversion options.
+
+    Attributes:
+        epoch_unit: Unit of numeric timestamps mapped to ``xs:dateTime``.
+        passthrough: Allow an XSD wrapper element with no matching protobuf
+            field to be filled from the current protobuf message (e.g.
+            ``MessageData`` when the proto puts its fields at top level).
+        strict: Treat warnings (missing required data, dropped values) as errors.
+        pretty: Indent the XML output.
+    """
+
+    epoch_unit: str = "s"
+    passthrough: bool = True
+    strict: bool = False
+    pretty: bool = True
+
+
+@dataclass(slots=True)
+class MappingConfig:
+    """The complete, merged configuration.
+
+    Attributes:
+        envelope_message: The top-level protobuf message in each input file.
+        payload_field: Envelope field holding the payload; empty means "find
+            the set message field whose type is mapped".
+        messages: Message mappings keyed by canonical protobuf name.
+        aliases: XSD element name -> protobuf field name, applied everywhere.
+        defaults: XSD path -> value, applied to every UCI message.
+        enums: Protobuf enum value -> XSD value, applied everywhere.
+        conversion: Global options.
+    """
+
+    envelope_message: str = ""
+    payload_field: str = ""
+    messages: dict[str, MessageMapping] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+    defaults: dict[str, Any] = field(default_factory=dict)
+    enums: dict[str, str] = field(default_factory=dict)
+    conversion: Conversion = field(default_factory=Conversion)
+
+    def mapping_for(self, proto_name: str) -> MessageMapping | None:
+        """Find the mapping for a protobuf message (full or short name, any case).
+
+        Args:
+            proto_name: Fully-qualified or short message name.
+
+        Returns:
+            The mapping, or ``None`` if the message is not configured.
+        """
+        for candidate in (proto_name, proto_name.rsplit(".", 1)[-1]):
+            found = self.messages.get(canonical_key(candidate))
+            if found is not None:
+                return found
+        return None
+
+
+def merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge two TOML-like dictionaries; ``override`` wins.
+
+    Args:
+        base: The lower-priority values (not modified).
+        override: The higher-priority values (not modified).
+
+    Returns:
+        A new merged dictionary.
+    """
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_dicts(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_config(path: str | Path | None = None, *, use_defaults: bool = True) -> MappingConfig:
+    """Load the built-in defaults, then merge an optional user file on top.
+
+    Args:
+        path: A TOML file, or ``None`` for defaults only.
+        use_defaults: Set ``False`` to ignore the built-in defaults (tests).
+
+    Returns:
+        The parsed configuration.
+
+    Raises:
+        ConfigError: If the TOML is invalid or has wrongly typed values.
+        FileNotFoundError: If ``path`` does not exist.
+    """
+    data: dict[str, Any] = {}
+    if use_defaults:
+        text = resources.files("pbtrans").joinpath("default_config.toml").read_text(encoding="utf-8")
+        data = _parse_toml(text, "default_config.toml")
+    if path is not None:
+        user_path = Path(path)
+        data = merge_dicts(data, _parse_toml(user_path.read_text(encoding="utf-8"), str(user_path)))
+    return config_from_dict(data)
+
+
+def _parse_toml(text: str, source: str) -> dict[str, Any]:
+    """Parse TOML text, wrapping syntax errors with the source name."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        msg = f"{source}: invalid TOML: {exc}"
+        raise ConfigError(msg) from exc
+
+
+def _str_dict(value: Any, where: str) -> dict[str, str]:
+    """Validate a table of string -> string."""
+    if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
+        msg = f"{where} must be a table of strings"
+        raise ConfigError(msg)
+    return dict(value)
+
+
+def _transforms(value: Any, where: str) -> dict[str, Transform]:
+    """Validate a table of path -> {scale, offset}."""
+    if not isinstance(value, dict):
+        msg = f"{where} must be a table"
+        raise ConfigError(msg)
+    result: dict[str, Transform] = {}
+    for path, spec in value.items():
+        if not isinstance(spec, dict) or not set(spec) <= {"scale", "offset"}:
+            msg = f"{where}.{path} must be a table with 'scale' and/or 'offset'"
+            raise ConfigError(msg)
+        try:
+            result[path] = Transform(
+                scale=float(spec["scale"]) if "scale" in spec else None,
+                offset=float(spec["offset"]) if "offset" in spec else None,
+            )
+        except (TypeError, ValueError) as exc:
+            msg = f"{where}.{path}: scale/offset must be numbers"
+            raise ConfigError(msg) from exc
+    return result
+
+
+def config_from_dict(data: dict[str, Any]) -> MappingConfig:
+    """Build a :class:`MappingConfig` from parsed TOML, validating types.
+
+    Args:
+        data: The parsed (and merged) TOML document.
+
+    Returns:
+        The configuration object.
+
+    Raises:
+        ConfigError: On unknown sections or wrongly typed values.
+    """
+    known = {"envelope", "messages", "aliases", "defaults", "enums", "conversion"}
+    unknown = set(data) - known
+    if unknown:
+        msg = f"unknown configuration section(s): {sorted(unknown)}"
+        raise ConfigError(msg)
+    config = MappingConfig()
+    envelope = data.get("envelope", {})
+    config.envelope_message = str(envelope.get("message", ""))
+    config.payload_field = str(envelope.get("payload_field", ""))
+    config.aliases = _str_dict(data.get("aliases", {}), "aliases")
+    config.enums = _str_dict(data.get("enums", {}), "enums")
+    defaults = data.get("defaults", {})
+    if not isinstance(defaults, dict):
+        msg = "defaults must be a table"
+        raise ConfigError(msg)
+    config.defaults = dict(defaults)
+    conversion = data.get("conversion", {})
+    allowed = {"epoch_unit", "passthrough", "strict", "pretty"}
+    if set(conversion) - allowed:
+        msg = f"unknown conversion option(s): {sorted(set(conversion) - allowed)}"
+        raise ConfigError(msg)
+    config.conversion = Conversion(
+        epoch_unit=str(conversion.get("epoch_unit", "s")),
+        passthrough=bool(conversion.get("passthrough", True)),
+        strict=bool(conversion.get("strict", False)),
+        pretty=bool(conversion.get("pretty", True)),
+    )
+    for proto_name, spec in data.get("messages", {}).items():
+        if not isinstance(spec, dict) or "uci" not in spec:
+            msg = f"messages.{proto_name} must be a table with a 'uci' key"
+            raise ConfigError(msg)
+        where = f"messages.{proto_name}"
+        config.messages[canonical_key(proto_name)] = MessageMapping(
+            proto=proto_name,
+            uci=str(spec["uci"]),
+            fields=_str_dict(spec.get("fields", {}), f"{where}.fields"),
+            defaults=dict(spec.get("defaults", {})),
+            transforms=_transforms(spec.get("transforms", {}), f"{where}.transforms"),
+            enums=_str_dict(spec.get("enums", {}), f"{where}.enums"),
+        )
+    return config

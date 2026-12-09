@@ -3,3 +3,10 @@ __pycache__/
 .venv/
 dist/
 .pytest_cache/
+agra/
+.coverage
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+poetry.toml

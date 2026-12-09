@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A tiny schema with the same structure and conventions as the A-GRA UCI
+     schema (abstract MessageType base, ID types with a hexBinary UUID,
+     choices, enumerations, an include whose name is slightly wrong). Tests use
+     it instead of the 160,000-line real schema so they run in milliseconds. -->
+<xs:schema xmlns:uci="urn:test:uci" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="urn:test:uci" elementFormDefault="qualified" version="001.0.TEST">
+  <xs:include schemaLocation="mini_security_v1.xsd"/>
+  <xs:element name="PositionReport" type="uci:PositionReportMT"/>
+  <xs:element name="LinkActivity" type="uci:LinkActivityMT"/>
+  <xs:complexType name="MessageType" abstract="true">
+    <xs:sequence>
+      <xs:element name="SecurityInformation" type="uci:SecurityInformationType"/>
+      <xs:element name="MessageHeader" type="uci:HeaderType"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="HeaderType">
+    <xs:sequence>
+      <xs:element name="SystemID" type="uci:SystemID_Type"/>
+      <xs:element name="Timestamp" type="uci:DateTimeType"/>
+      <xs:element name="SchemaVersion" type="xs:string"/>
+      <xs:element name="Mode" type="uci:MessageModeEnum"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="ID_Type">
+    <xs:sequence>
+      <xs:element name="UUID" type="uci:UniversallyUniqueIdentifierType"/>
+      <xs:element name="DescriptiveLabel" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="SystemID_Type">
+    <xs:complexContent>
+      <xs:extension base="uci:ID_Type"/>
+    </xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="PositionReportMT">
+    <xs:complexContent>
+      <xs:extension base="uci:MessageType">
+        <xs:sequence>
+          <xs:element name="MessageData" type="uci:PositionReportMDT"/>
+        </xs:sequence>
+      </xs:extension>
+    </xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="PositionReportMDT">
+    <xs:sequence>
+      <xs:element name="PositionReportData" type="uci:PositionReportDataType" maxOccurs="2"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="PositionReportDataType">
+    <xs:sequence>
+      <xs:element name="SystemID" type="uci:SystemID_Type"/>
+      <xs:element name="State" type="uci:NavigationStateEnum"/>
+      <xs:element name="Position" type="uci:PointChoiceType"/>
+      <xs:element name="Speed" type="uci:SpeedType" minOccurs="0"/>
+      <xs:element name="Valid" type="xs:boolean" minOccurs="0"/>
+      <xs:element name="Tag" type="xs:string" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="PointChoiceType">
+    <xs:choice>
+      <xs:element name="AbsolutePoint" type="uci:PointType"/>
+      <xs:element name="RelativePoint" type="uci:RelativePointType"/>
+    </xs:choice>
+  </xs:complexType>
+  <xs:complexType name="PointType">
+    <xs:sequence>
+      <xs:element name="Latitude" type="uci:AngleType"/>
+      <xs:element name="Longitude" type="uci:AngleType"/>
+      <xs:element name="Timestamp" type="uci:DateTimeType" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="RelativePointType">
+    <xs:sequence>
+      <xs:element name="Offset" type="xs:double"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="LinkActivityMT">
+    <xs:complexContent>
+      <xs:extension base="uci:MessageType">
+        <xs:sequence>
+          <xs:element name="MessageData" type="uci:LinkActivityMDT"/>
+        </xs:sequence>
+      </xs:extension>
+    </xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="LinkActivityMDT">
+    <xs:sequence>
+      <xs:element name="SubsystemID" type="uci:ID_Type"/>
+      <xs:element name="Activity" type="uci:ActivityType" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="ActivityType">
+    <xs:sequence>
+      <xs:element name="ActivityID" type="uci:ID_Type"/>
+      <xs:element name="LinkStatistics" type="uci:LinkStatisticsType" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="LinkStatisticsType">
+    <xs:sequence>
+      <xs:element name="SignalToNoiseRatio" type="xs:double" minOccurs="0"/>
+      <xs:element name="TxLatency" type="uci:DurationType" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:simpleType name="UniversallyUniqueIdentifierType">
+    <xs:restriction base="xs:hexBinary">
+      <xs:length value="16"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="DateTimeType">
+    <xs:restriction base="xs:dateTime">
+      <xs:pattern value=".+Z"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="DurationType">
+    <xs:restriction base="xs:duration"/>
+  </xs:simpleType>
+  <xs:simpleType name="AngleType">
+    <xs:restriction base="xs:double">
+      <xs:minInclusive value="-3.141592653589793"/>
+      <xs:maxInclusive value="3.141592653589793"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="SpeedType">
+    <xs:restriction base="uci:DoubleNonNegativeType"/>
+  </xs:simpleType>
+  <xs:simpleType name="DoubleNonNegativeType">
+    <xs:restriction base="xs:double">
+      <xs:minInclusive value="0"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="MessageModeEnum">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="LIVE"/>
+      <xs:enumeration value="SIMULATION"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="NavigationStateEnum">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="ALIGNING"/>
+      <xs:enumeration value="GPS"/>
+      <xs:enumeration value="FREE_INERTIAL"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

@@ -1,0 +1,58 @@
+// Test envelope schema matching tests/data/mini_uci.xsd.
+syntax = "proto3";
+package test.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+import "common.proto";
+
+enum NavigationState {
+  NAVIGATION_STATE_UNSPECIFIED = 0;
+  NAVIGATION_STATE_GPS = 1;
+  NAVIGATION_STATE_FREE_INERTIAL = 2;
+}
+
+message Point {
+  double latitude = 1;
+  double longitude = 2;
+  google.protobuf.Timestamp timestamp = 3;
+}
+
+message PositionData {
+  string system_id = 1;
+  NavigationState state = 2;
+  Point absolute_point = 3;
+  google.protobuf.DoubleValue speed = 4;
+  optional bool valid = 5;
+  repeated string tag = 6;
+}
+
+message PositionReport {
+  repeated PositionData position_report_data = 1;
+}
+
+message LinkStats {
+  double snr_db = 1;
+  google.protobuf.Duration tx_latency = 2;
+}
+
+message LinkMeasurements {
+  common.v1.Id subsystem_id = 1;
+  string activity_id = 2;
+  LinkStats link_statistics = 3;
+}
+
+message Header {
+  common.v1.Id system_id = 1;
+  google.protobuf.Timestamp timestamp = 2;
+}
+
+message Envelope {
+  Header message_header = 1;
+  oneof payload {
+    PositionReport position_report = 10;
+    LinkMeasurements link_measurements = 11;
+  }
+  map<string, string> labels = 20;
+}

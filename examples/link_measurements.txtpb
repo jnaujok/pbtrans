@@ -1,0 +1,19 @@
+# Text-format example: a LinkMeasurements payload inside the envelope.
+message_header {
+  system_id { uuid: "0f8fad5b-d9cb-469f-a165-70867728950e" descriptive_label: "Demo aircraft" }
+  timestamp { seconds: 1765238460 }
+}
+link_measurements {
+  subsystem_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+  activity_id: "16fd2706-8baf-433b-82eb-8c7fada847da"
+  capability_id: "886313e1-3b8a-5372-9b90-0c9aee199e5d"
+  activity_state: ACTIVITY_STATE_ACTIVE_UNCONSTRAINED
+  link_statistics {
+    carrier_to_noise_ratio: 18.5
+    signal_to_noise_ratio: 12.25
+    message_error_rate: 0.5
+    bit_error_rate: 0.001
+    tx_latency_seconds: 0.120
+    rx_latency_seconds: 0.095
+  }
+}

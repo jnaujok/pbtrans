@@ -1,0 +1,20 @@
+# Text-format example: a PositionReportDetailed inside the envelope.
+message_header {
+  system_id { uuid: "0f8fad5b-d9cb-469f-a165-70867728950e" descriptive_label: "Demo aircraft" }
+  timestamp { seconds: 1765238400 }
+}
+position_report_detailed {
+  position_report_data {
+    system_id: "0f8fad5bd9cb469fa16570867728950e"
+    navigation_solution_state: NAVIGATION_SOLUTION_STATE_GPS
+    kinematics {
+      absolute_point { latitude: 0.6283 longitude: -1.9373 altitude: 3048.0 timestamp { seconds: 1765238400 nanos: 250000000 } }
+      velocity { north_speed: 120.5 east_speed: -3.25 down_speed: 0.0 }
+    }
+    kinematics_error {
+      position_position_covariance { pn_pn: 4.0 pn_pe: 0.1 pe_pe: 4.0 }
+      position_velocity_covariance { pn_vn: 0.01 pn_ve: 0.0 pe_vn: 0.0 pe_ve: 0.01 }
+      velocity_velocity_covariance { vn_vn: 0.25 vn_ve: 0.0 ve_ve: 0.25 }
+    }
+  }
+}

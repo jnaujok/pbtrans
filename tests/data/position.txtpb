@@ -1,0 +1,15 @@
+message_header {
+  system_id { uuid: "0f8fad5b-d9cb-469f-a165-70867728950e" descriptive_label: "Test" }
+  timestamp { seconds: 1765238400 }
+}
+position_report {
+  position_report_data {
+    system_id: "00112233445566778899aabbccddeeff"
+    state: NAVIGATION_STATE_GPS
+    absolute_point { latitude: 0.5 longitude: -1.25 timestamp { seconds: 1765238400 nanos: 500000000 } }
+    speed { value: 101.5 }
+    valid: true
+    tag: "a"
+    tag: "b"
+  }
+}

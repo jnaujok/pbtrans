@@ -1,13 +1,199 @@
 # pbtrans
 
-Reads a protobuf description (using a pure-Python protobuf implementation), decodes protobuf files in text or binary form, and converts them into UCI messages in XML following the [OpenArsenal](https://github.com/open-arsenal/a-gra) schema.
+[![CI](https://github.com/jnaujok/pbtrans/actions/workflows/ci.yml/badge.svg)](https://github.com/jnaujok/pbtrans/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Poetry](https://img.shields.io/badge/packaging-poetry-cyan)](https://python-poetry.org/)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![Checked with mypy](https://img.shields.io/badge/mypy-strict-blue)](https://mypy-lang.org/)
 
-Initially supported messages: `LinkMeasurements` and `PositionReportDetailed`.
+Convert protobuf messages, in text or binary form, into **UCI XML** that conforms to
+the [OpenArsenal A-GRA](https://github.com/open-arsenal/a-gra) schema.
 
-## Setup
+* **Pure Python.** It uses [`protobuf-py-pure`](https://pypi.org/project/protobuf-py-pure/)
+  for protobuf and compiles `.proto` files itself, so `protoc` isn't needed.
+* **Schema-driven.** The UCI XSD decides structure, order and value formats, so a new
+  schema version is a file swap.
+* **Tolerant names.** `system_id`, `systemId` and `SystemID` all match. Prefixed
+  protobuf enum values (`NAVIGATION_SOLUTION_STATE_GPS`) map to UCI values (`GPS`).
+* **Envelope aware.** It finds the payload inside your envelope message and picks the
+  UCI target from config.
 
-This project uses [Poetry](https://python-poetry.org/).
+See the **[roadmap](ROADMAP.md)** for the plan, status and architecture.
+
+## Supported messages
+
+| Protobuf payload | UCI message (A-GRA 6.0a) |
+| --- | --- |
+| `PositionReportDetailed` | `PositionReportDetailed` |
+| `LinkMeasurements` | `CommTerminalActivity` (`MessageData/Activity/LinkStatistics`) |
+
+Adding a message is a config entry. See [Mapping config](#mapping-config).
+
+## Install
 
 ```bash
-poetry install
+git clone https://github.com/jnaujok/pbtrans.git
+cd pbtrans
+poetry install                     # add --extras validate for full XSD validation
 ```
+
+Get the UCI schema (the two XSD files are enough):
+
+```bash
+mkdir -p agra && cd agra
+curl -fsSLO https://raw.githubusercontent.com/open-arsenal/a-gra/main/Schema/A-GRA_MessageDefinitions_v6_0_a.xsd
+curl -fsSLO https://raw.githubusercontent.com/open-arsenal/a-gra/main/Schema/A-GRA_SecurityMarkings_v6_0_a.xsd
+cd ..
+export PBTRANS_XSD=$PWD/agra/A-GRA_MessageDefinitions_v6_0_a.xsd
+```
+
+The upstream schema includes `A-GRA_SecurityMarkings_v6_0.xsd`, but the file is
+published as `..._v6_0_a.xsd`. pbtrans notices and uses the right file, so you
+don't need to edit it.
+
+## Quick start
+
+```bash
+poetry run pbtrans convert \
+  -p examples/envelope.proto \
+  -c examples/pbtrans.toml \
+  examples/position_report.txtpb
+```
+
+Output (abridged):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<PositionReportDetailed xmlns="https://www.vdl.afrl.af.mil/programs/oam">
+  <SecurityInformation>
+    <Classification>U</Classification>
+    ...
+  </SecurityInformation>
+  <MessageHeader>
+    <SystemID><UUID>0F8FAD5BD9CB469FA16570867728950E</UUID>...</SystemID>
+    <Timestamp>2025-12-09T00:00:00Z</Timestamp>
+    <SchemaVersion>006.0.ASK</SchemaVersion>
+    <Mode>LIVE</Mode>
+  </MessageHeader>
+  <MessageData>
+    <PositionReportData>
+      <PositionSource><SystemID><UUID>0F8FAD5BD9CB469FA16570867728950E</UUID></SystemID></PositionSource>
+      <NavigationSolutionState>GPS</NavigationSolutionState>
+      <Kinematics>
+        <Position><AbsolutePoint><Latitude>0.6283</Latitude>...</AbsolutePoint></Position>
+        ...
+```
+
+## Command line
+
+```text
+pbtrans convert -p SCHEMA [-p SCHEMA...] [-I DIR] [--xsd XSD] [-c CONFIG]
+                [-m ENVELOPE] [-f auto|text|binary|delimited] [-o OUT]
+                [--strict] [--validate] INPUT [INPUT...]
+pbtrans list-messages -p SCHEMA [-I DIR]
+pbtrans show-uci [--xsd XSD] [--depth N] UCI_MESSAGE
+```
+
+* `-p` takes `.proto` files or descriptor sets (`.binpb`, `.desc`, `.protoset`, `.pb`).
+* `-f auto` picks text or binary from the file suffix, then by sniffing the bytes. Use
+  `delimited` for a stream of varint-length-prefixed messages.
+* `-o` writes a single `.xml` file, or a directory with one file per payload.
+* `--validate` checks output against the full XSD (needs `--extras validate`; the first
+  run takes about 30 s to build the schema model).
+* Exit codes: `0` clean, `1` error, `2` written with warnings.
+
+`show-uci` prints the element tree of a UCI message. Its paths are the keys used in
+the mapping config:
+
+```bash
+poetry run pbtrans show-uci CommTerminalActivity --depth 4
+```
+
+## Mapping config
+
+The built-in defaults ([`default_config.toml`](src/pbtrans/default_config.toml)) are
+always loaded. Your file is merged on top, so it only needs the differences:
+
+```toml
+[envelope]
+message = "acme.uci.v1.Envelope"   # top-level message in each input file
+payload_field = ""                 # optional: the field holding the payload
+
+[messages.LinkMeasurements]        # protobuf payload message (short or full name)
+uci = "CommTerminalActivity"       # UCI message to produce
+
+# XSD path (below the message root)  ->  protobuf field (relative to the
+# message matched at the parent path; dotted paths reach into sub-messages)
+[messages.LinkMeasurements.fields]
+"MessageData/Activity/LinkStatistics/TxLatency" = "tx_latency_seconds"
+
+# Numeric transforms: value * scale + offset
+[messages.PositionReportDetailed.transforms]
+"MessageData/PositionReportData/Kinematics/Position/AbsolutePoint/Latitude" = { scale = 0.017453292519943295 }
+
+[aliases]           # XSD element name -> protobuf field name, everywhere
+[enums]             # protobuf enum value -> XSD value, everywhere
+
+[defaults]          # used when the payload has no value ("@now", "@schema_version")
+"SecurityInformation/Classification" = "U"
+
+[conversion]
+epoch_unit = "s"    # numeric timestamps: s, ms, us or ns
+passthrough = true  # fill wrapper elements (MessageData...) from the payload itself
+strict = false
+```
+
+### How fields are matched
+
+For each element the XSD allows, in schema order, pbtrans looks for a protobuf field:
+
+1. a `fields` override for that exact XSD path,
+2. a global `aliases` entry,
+3. the same name, ignoring case, underscores and dashes (also the field's JSON name).
+
+When names line up but shapes differ, pbtrans adapts:
+
+* A scalar such as `system_id: "..."` aimed at an ID element fills its single
+  required leaf (`SystemID/UUID`).
+* A wrapper message (`google.protobuf.DoubleValue` or your own one-field message)
+  aimed at a simple element is unwrapped.
+* An XSD wrapper with no matching field (`MessageData`, or `Activity` for
+  `LinkMeasurements`) is filled from the current message.
+* For XSD choices, the first branch backed by data wins.
+
+Anything the sender set that never reaches the XML is listed as
+`note: ... unmapped protobuf field ...`, which tells you where a `fields` override is
+needed.
+
+## Library use
+
+```python
+from pbtrans import Pipeline, SchemaIndex, load_config, load_registry
+
+registry = load_registry(["envelope.proto"], include_paths=["protos"])
+index = SchemaIndex.load("agra/A-GRA_MessageDefinitions_v6_0_a.xsd")
+pipeline = Pipeline(registry, index, load_config("pbtrans.toml"))
+
+for result in pipeline.convert_file("message.binpb"):
+    print(result.warnings, result.unmapped)
+    print(result.to_xml())
+```
+
+## Development
+
+```bash
+poetry install --extras validate
+poetry run pytest                  # unit tests, ~99% coverage
+poetry run ruff check src tests && poetry run ruff format --check src tests
+poetry run mypy                    # strict
+```
+
+The unit tests use a small UCI-shaped schema in `tests/data/`, so they run in seconds.
+Set `PBTRANS_AGRA_XSD` to the real schema to also run the A-GRA integration tests, and
+add `PBTRANS_FULL_VALIDATION=1` to validate their output against the full XSD.
+CI does both.
+
+## License
+
+[MIT](LICENSE)

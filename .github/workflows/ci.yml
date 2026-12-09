@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    env:
+      PBTRANS_AGRA_XSD: ${{ github.workspace }}/agra/A-GRA_MessageDefinitions_v6_0_a.xsd
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry
+        run: pipx install poetry
+
+      - name: Install dependencies
+        run: poetry install --extras validate --no-interaction
+
+      - name: Lint (ruff)
+        run: |
+          poetry run ruff check src tests
+          poetry run ruff format --check src tests
+
+      - name: Type check (mypy)
+        run: poetry run mypy
+
+      - name: Download the A-GRA UCI schema
+        # Only the two XSDs; the upstream repository also holds ~100 MB of PDFs.
+        run: |
+          mkdir -p agra
+          base=https://raw.githubusercontent.com/open-arsenal/a-gra/main/Schema
+          for f in A-GRA_MessageDefinitions_v6_0_a.xsd A-GRA_SecurityMarkings_v6_0_a.xsd; do
+            curl -fsSL --retry 3 -o "agra/$f" "$base/$f"
+          done
+
+      - name: Test
+        run: poetry run pytest --cov=pbtrans --cov-report=term-missing --cov-report=xml
+
+      - name: Full XSD validation of the examples
+        if: matrix.python-version == '3.12'
+        env:
+          PBTRANS_FULL_VALIDATION: "1"
+        run: poetry run pytest tests/test_integration_agra.py -q
