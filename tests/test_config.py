@@ -82,7 +82,7 @@ class TestConfigFromDict:
                 },
                 "aliases": {"Speed": "spd"},
                 "enums": {"G": "H"},
-                "conversion": {"epoch_unit": "ms", "passthrough": False, "pretty": False},
+                "conversion": {"epoch_unit": "ms", "passthrough": False, "pretty": False, "salvage": True},
             }
         )
         mapping = config.mapping_for("pkg.Pos")
@@ -95,6 +95,7 @@ class TestConfigFromDict:
         assert config.conversion.epoch_unit == "ms"
         assert config.conversion.passthrough is False
         assert config.conversion.pretty is False
+        assert config.conversion.salvage is True
 
     @pytest.mark.parametrize(
         ("wrap", "expected"),

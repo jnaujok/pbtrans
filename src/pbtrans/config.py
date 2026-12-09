@@ -110,12 +110,17 @@ class Conversion:
             ``MessageData`` when the proto puts its fields at top level).
         strict: Treat warnings (missing required data, dropped values) as errors.
         pretty: Indent the XML output.
+        salvage: Convert the complete part of truncated binary messages
+            instead of failing (see :mod:`pbtrans.salvage`). Turn this on
+            for feeds that routinely arrive cut off, such as one message per
+            UDP datagram; ``--salvage`` does the same for one run.
     """
 
     epoch_unit: str = "s"
     passthrough: bool = True
     strict: bool = False
     pretty: bool = True
+    salvage: bool = False
 
 
 @dataclass(slots=True)
@@ -290,7 +295,7 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
         raise ConfigError(msg)
     config.defaults = dict(defaults)
     conversion = data.get("conversion", {})
-    allowed = {"epoch_unit", "passthrough", "strict", "pretty"}
+    allowed = {"epoch_unit", "passthrough", "strict", "pretty", "salvage"}
     if set(conversion) - allowed:
         msg = f"unknown conversion option(s): {sorted(set(conversion) - allowed)}"
         raise ConfigError(msg)
@@ -299,6 +304,7 @@ def config_from_dict(data: dict[str, Any]) -> MappingConfig:
         passthrough=bool(conversion.get("passthrough", True)),
         strict=bool(conversion.get("strict", False)),
         pretty=bool(conversion.get("pretty", True)),
+        salvage=bool(conversion.get("salvage", False)),
     )
     for proto_name, spec in data.get("messages", {}).items():
         if not isinstance(spec, dict) or "uci" not in spec:
