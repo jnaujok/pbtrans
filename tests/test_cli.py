@@ -338,6 +338,17 @@ class TestServerMode:
         assert not (inbox / "failed").exists()
         assert (inbox / "processed" / "m-PROTOBUF-1.txtpb").exists()
 
+    @pytest.mark.usefixtures("stop_after_first_scan")
+    def test_stop_summary_totals_warnings(self, base_args: list[str], tmp_path: Path) -> None:
+        inbox = tmp_path / "in"
+        inbox.mkdir()
+        (inbox / "m-PROTOBUF-1.txtpb").write_text("position_report { position_report_data { } }")
+        os.utime(inbox / "m-PROTOBUF-1.txtpb", (1, 1))
+        code, _, err = run(*base_args, "--server", str(inbox), "-o", str(tmp_path / "out"), "--settle", "0")
+        assert code == EXIT_OK, err
+        assert "stopped: 1 converted, 0 failed" in err
+        assert "  warning: 1 x PositionReport: " in err
+
     def test_sigterm_sets_stop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import signal
         import threading

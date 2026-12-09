@@ -174,12 +174,38 @@ class TestScanOnce:
             server.scan_once()
         assert "found 1 matching file(s)" in caplog.text
 
-    def test_empty_folder_says_nothing(
+    def test_empty_folder_says_waiting(
         self, pipeline: Pipeline, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
     ) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        with caplog.at_level(logging.INFO, logger="pbtrans.server"):
+            server.scan_once()
+            server.scan_once()  # later scans are quiet
+        assert [r.getMessage() for r in caplog.records] == [
+            f"reading {tmp_path} for *PROTOBUF* ...",
+            f"{tmp_path} is empty; waiting for files",
+        ]
+        assert all(r.levelno == logging.INFO for r in caplog.records)
+
+    @pytest.fixture
+    def report_every_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from pbtrans import server as server_module
+
+        monkeypatch.setattr(server_module, "PROGRESS_EVERY", 0.0)
+
+    @pytest.mark.usefixtures("report_every_file")
+    def test_first_scan_logs_progress(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        text = (data_dir / "position.txtpb").read_text()
+        for n in range(3):
+            drop(tmp_path, clock, text, name=f"m-PROTOBUF-{n}.txtpb")
         with caplog.at_level(logging.INFO, logger="pbtrans.server"):
             make_server(pipeline, tmp_path, clock).scan_once()
-        assert caplog.records == []
+        messages = [r.getMessage() for r in caplog.records]
+        assert messages[1] == "checking 3 matching file(s) ..."
+        assert "checked 2 of 3 file(s)" in messages
+        assert messages[-1].startswith(f"found 3 matching file(s) in {tmp_path}; converting them")
 
     def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
         sink = Recorder()
@@ -315,6 +341,36 @@ class TestScanOnce:
         with caplog.at_level(logging.WARNING):
             server.scan_once()
         assert "PositionReport:" in caplog.text
+
+    def test_each_warning_kind_logged_once_and_counted(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        for n in range(3):  # three files with the same gap
+            drop(tmp_path, clock, "position_report { position_report_data { } }", name=f"m-PROTOBUF-{n}.txtpb")
+        server.scan_once()
+        with caplog.at_level(logging.WARNING, logger="pbtrans.server"):
+            assert server.scan_once() == 3
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        kinds = len(server.warning_counts)
+        assert kinds >= 1
+        assert len(warnings) == kinds  # once per kind, not once per file
+        assert all(w.endswith("(shown once; repeats are counted)") for w in warnings)
+        assert set(server.warning_counts.values()) == {3}
+
+    def test_numbers_do_not_split_warning_kinds(self, pipeline: Pipeline, tmp_path: Path, clock: Clock) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        server._count_warning(tmp_path / "a", "M", "input was truncated at 1472 bytes")
+        server._count_warning(tmp_path / "b", "M", "input was truncated at 1460 bytes")
+        assert server.warning_counts == {"M: input was truncated at N bytes": 2}
+
+    def test_warning_summary(self, pipeline: Pipeline, tmp_path: Path, clock: Clock) -> None:
+        server = make_server(pipeline, tmp_path, clock)
+        for n in range(3):
+            for _ in range(n + 1):
+                server._count_warning(tmp_path, "M", f"gap {chr(97 + n)}")
+        assert server.warning_summary(limit=2) == ["3 x M: gap c", "2 x M: gap b", "... and 1 more kind(s)"]
+        assert server.warning_summary() == ["3 x M: gap c", "2 x M: gap b", "1 x M: gap a"]
 
 
 class TestRun:

@@ -30,7 +30,10 @@ from __future__ import annotations
 import fnmatch
 import logging
 import os
+import re
 import threading
+import time as _time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +52,14 @@ LOG = logging.getLogger(__name__)
 DEFAULT_PATTERN = "*PROTOBUF*"
 #: Sub-folders (of the watched folder) that converted and failed files move to.
 PROCESSED_DIR, FAILED_DIR = "processed", "failed"
+
+#: Numbers vary between otherwise identical warnings (byte offsets, list
+#: indexes); they are masked so such warnings count as one kind.
+_NUMBERS = re.compile(r"\d+")
+
+#: During the first look at a folder, log progress this often (seconds), so a
+#: big backlog on a slow mount does not look like a hang.
+PROGRESS_EVERY = 5.0
 
 #: Receives one converted file: its path and the results converted from it.
 Sink = Callable[[Path, Sequence[ConversionResult]], None]
@@ -125,6 +136,10 @@ class FolderServer:
     pending: int = 0
     #: Completed scans; the first one only takes stock of what is there.
     scans: int = 0
+    #: How often each kind of conversion warning has occurred. Each kind is
+    #: logged once, the first time; a backlog of thousands of files with the
+    #: same gap would otherwise bury everything else in the log.
+    warning_counts: Counter[str] = field(default_factory=Counter)
     _seen: dict[Path, _Seen] = field(default_factory=dict, repr=False)
     _done: set[Path] = field(default_factory=set, repr=False)
     _ignored: set[Path] = field(default_factory=set, repr=False)
@@ -152,11 +167,20 @@ class FolderServer:
         handled = 0
         now = self.clock()
         current: dict[Path, _Seen] = {}
+        first = self.scans == 0
+        if first:
+            LOG.info("reading %s for %s ...", self.watch_dir, self.pattern)
         candidates = self._list_candidates()
         self.pending = len(candidates)
-        for path in candidates:
+        if first and candidates:
+            LOG.info("checking %s matching file(s) ...", f"{len(candidates):,}")
+        next_report = _time.monotonic() + PROGRESS_EVERY
+        for checked, path in enumerate(candidates):
             if stop is not None and stop.is_set():
                 break
+            if first and _time.monotonic() >= next_report:
+                LOG.info("checked %s of %s file(s)", f"{checked:,}", f"{len(candidates):,}")
+                next_report += PROGRESS_EVERY
             try:
                 stat = path.stat()
             except FileNotFoundError:  # removed between listing and stat
@@ -203,14 +227,20 @@ class FolderServer:
     def _report_first_scan(self, matched: int) -> None:
         """Say what the first look found; explain an empty match."""
         if matched:
-            LOG.info("found %d matching file(s) in %s", matched, self.watch_dir)
+            LOG.info(
+                "found %s matching file(s) in %s; converting them once they are unchanged on the next look",
+                f"{matched:,}",
+                self.watch_dir,
+            )
             return
         try:
             with os.scandir(self.watch_dir) as entries:
                 others = sorted(e.name for e in entries if e.is_file())
         except OSError:  # pragma: no cover - the folder vanished mid-run
             return
-        if others:
+        if not others:
+            LOG.info("%s is empty; waiting for files", self.watch_dir)
+        else:
             LOG.warning(
                 "no files in %s match %r (%d other file(s), e.g. %s); set --pattern to match them",
                 self.watch_dir,
@@ -218,6 +248,23 @@ class FolderServer:
                 len(others),
                 others[0],
             )
+
+    def _count_warning(self, path: Path, uci_name: str, warning: str) -> None:
+        """Log a kind of warning the first time it is seen; count it always."""
+        kind = f"{uci_name}: {_NUMBERS.sub('N', warning)}"
+        first = kind not in self.warning_counts
+        self.warning_counts[kind] += 1
+        if first:
+            LOG.warning("%s: %s: %s (shown once; repeats are counted)", path.name, uci_name, warning)
+        else:
+            LOG.debug("%s: %s: %s", path.name, uci_name, warning)
+
+    def warning_summary(self, limit: int = 10) -> list[str]:
+        """The most frequent warning kinds, as ``"<count> x <kind>"`` lines."""
+        lines = [f"{count:,} x {kind}" for kind, count in self.warning_counts.most_common(limit)]
+        if len(self.warning_counts) > limit:
+            lines.append(f"... and {len(self.warning_counts) - limit} more kind(s)")
+        return lines
 
     def run(self, stop: threading.Event, poll_interval: float = 0.5) -> None:
         """Scan until ``stop`` is set.
@@ -249,7 +296,7 @@ class FolderServer:
             return True
         for result in results:
             for warning in result.warnings:
-                LOG.warning("%s: %s: %s", path.name, result.uci_name, warning)
+                self._count_warning(path, result.uci_name, warning)
         try:
             for sink in self.sinks:
                 sink(path, results)

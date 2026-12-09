@@ -145,7 +145,7 @@ class ServerApp(App[None]):
     SUB_TITLE = "server mode"
     CSS = """
     #status { height: 1; padding: 0 1; background: $boost; }
-    #recent { height: 2fr; }
+    #recent { height: 1fr; }
     #log { height: 1fr; border-top: solid $primary; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -180,6 +180,7 @@ class ServerApp(App[None]):
         self.finished = threading.Event()
         self.finished.set()
         self._log_handler = _PanelLogHandler(self)
+        self._saved_logging: tuple[int, bool] = (logging.NOTSET, True)
         server.listeners.append(self._on_server_event)
 
     # ------------------------------------------------------------ layout
@@ -212,7 +213,8 @@ class ServerApp(App[None]):
             table.add_column("Reports", key="reports")
             table.add_column("Age", key="age")
             self.set_interval(1.0, self._refresh_link_ages)
-        logging.getLogger("pbtrans").addHandler(self._log_handler)
+        self._attach_logging()
+        self.write_log(Text(f"{datetime.now():%H:%M:%S} starting server mode {self.output}".rstrip()))
         self._refresh_status()
         self.set_interval(0.5, self._refresh_status)  # backlog moves between events too
         self.finished.clear()
@@ -221,7 +223,26 @@ class ServerApp(App[None]):
     def on_unmount(self) -> None:
         """Stop the server thread and detach logging."""
         self.stop()
-        logging.getLogger("pbtrans").removeHandler(self._log_handler)
+        self._detach_logging()
+
+    def _attach_logging(self) -> None:
+        """Send pbtrans logging to the log panel, progress (INFO) included.
+
+        Records stop propagating to the console handler meanwhile: it writes
+        to the real terminal and would scribble over the screen.
+        """
+        logger = logging.getLogger("pbtrans")
+        self._saved_logging = (logger.level, logger.propagate)
+        if logger.getEffectiveLevel() > logging.INFO:
+            logger.setLevel(logging.INFO)
+        logger.propagate = False
+        logger.addHandler(self._log_handler)
+
+    def _detach_logging(self) -> None:
+        logger = logging.getLogger("pbtrans")
+        logger.removeHandler(self._log_handler)
+        level, logger.propagate = self._saved_logging
+        logger.setLevel(level)
 
     def stop(self) -> None:
         """Tell the server thread to finish: no new files, abort waits."""
@@ -332,6 +353,9 @@ class ServerApp(App[None]):
         table.clear()
         for name, count in sorted(self.totals.per_message.items()):
             table.add_row(name, count)
+        # Warnings by kind: each is logged once, so the counts live here.
+        for kind, count in self.server.warning_counts.most_common():
+            table.add_row(Text(f"⚠ {kind}", style="yellow"), count)
 
     def _refresh_status(self) -> None:
         state = "PAUSED" if self.paused else "watching"

@@ -60,7 +60,8 @@ async def wait_for(pilot: object, condition: Callable[[], bool], timeout: float 
 
 
 def log_text(app: ServerApp) -> str:
-    return "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+    """The log panel's text, with wrapped lines joined back up (long paths wrap)."""
+    return " ".join(" ".join(line.text for line in app.query_one("#log", RichLog).lines).split())
 
 
 class TestTotals:
@@ -283,3 +284,36 @@ class TestBacklogStatus:
         assert app._backlog_text() == "looking at the folder… 57,000 matching"
         server.scans = 1
         assert app._backlog_text() == "57,000 queued"
+
+
+class TestLogPanel:
+    def test_shows_startup_and_scan_progress_at_once(self, server: FolderServer) -> None:
+        logger = logging.getLogger("pbtrans")
+        before = (logger.level, logger.propagate)
+        app = ServerApp(server, poll_interval=60, output="→ files in out")
+
+        async def scenario(pilot: object) -> None:
+            await wait_for(pilot, lambda: "is empty; waiting for files" in log_text(app))
+            assert "starting server mode → files in out" in log_text(app)
+            assert "reading " in log_text(app)
+            assert logger.propagate is False  # the console handler would draw over the screen
+
+        run(app, scenario)
+        assert (logger.level, logger.propagate) == before
+
+
+class TestWarningTotals:
+    def test_totals_tab_lists_warning_kinds(self, server: FolderServer, tmp_path: Path) -> None:
+        server.warning_counts.update({"PositionReport: Kinematics: required element missing": 57000})
+        app = ServerApp(server, poll_interval=60)
+
+        async def scenario(pilot: object) -> None:
+            app.record_event(ServerEvent("converted", tmp_path / "x", [result()]))
+            await pilot.pause()  # type: ignore[attr-defined]
+            table = app.query_one("#totals", DataTable)
+            rows = [table.get_row_at(i) for i in range(table.row_count)]
+            assert rows[0] == ["PositionReport", 1]
+            assert str(rows[1][0]) == "⚠ PositionReport: Kinematics: required element missing"
+            assert rows[1][1] == 57000
+
+        run(app, scenario)
