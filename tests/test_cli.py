@@ -6,9 +6,12 @@ import io
 from pathlib import Path
 
 import pytest
+from protobuf import Registry
+from protobuf.txtpb import message_from_text
 
 from pbtrans import __version__
 from pbtrans.cli import EXIT_ERROR, EXIT_OK, EXIT_WARNINGS, build_parser, main, output_path_for, render_uci_tree
+from pbtrans.proto_loader import find_message
 from pbtrans.xsd_index import SchemaIndex
 
 CONFIG = """
@@ -107,6 +110,18 @@ class TestConvert:
         assert code == EXIT_ERROR
         assert out == ""
         assert "strict mode" in err
+
+    def test_salvage_flag(self, base_args: list[str], registry: Registry, data_dir: Path, tmp_path: Path) -> None:
+        envelope = find_message(registry, "Envelope")
+        text = (data_dir / "position.txtpb").read_text()
+        path = tmp_path / "cut.bin"
+        path.write_bytes(message_from_text(envelope.type, text).to_binary()[:-2])
+        code, _, err = run(*base_args, "-f", "binary", str(path))
+        assert code == EXIT_ERROR
+        code, out, err = run(*base_args, "-f", "binary", "--salvage", str(path))
+        assert code == EXIT_WARNINGS
+        assert "input was truncated at" in err
+        assert "<PositionReport" in out
 
     def test_decode_error(self, base_args: list[str], tmp_path: Path) -> None:
         payload = tmp_path / "p.txtpb"

@@ -85,6 +85,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     convert.add_argument("--strict", action="store_true", help="fail on any conversion warning")
     convert.add_argument(
+        "--salvage",
+        action="store_true",
+        help="convert the complete part of truncated binary messages (e.g. cut off by a UDP packet limit)",
+    )
+    convert.add_argument(
         "--validate", action="store_true", help="validate output with xmlschema (slow; needs the 'validate' extra)"
     )
 
@@ -167,7 +172,7 @@ def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     all_results: list[tuple[Path, int, ConversionResult]] = []
     had_warnings = False
     for input_path in args.inputs:
-        results = pipeline.convert_file(input_path, fmt)
+        results = pipeline.convert_file(input_path, fmt, salvage=args.salvage)
         for number, result in enumerate(results, start=1):
             all_results.append((input_path, number, result))
             for warning in result.warnings:

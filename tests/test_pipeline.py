@@ -9,7 +9,7 @@ from protobuf import Registry
 from protobuf.txtpb import message_from_text
 
 from pbtrans.converter import ConversionError
-from pbtrans.decoder import PayloadFormat, ProtoField, ProtoNode
+from pbtrans.decoder import DecodeError, PayloadFormat, ProtoField, ProtoNode
 from pbtrans.pipeline import ExtractedPayload, Pipeline, extract_payloads
 from pbtrans.proto_loader import SchemaLoadError, find_message
 from pbtrans.xsd_index import SchemaIndex
@@ -123,6 +123,31 @@ class TestPipeline:
         [result] = pipeline.convert_file(path, PayloadFormat.BINARY)
         assert result.uci_name == "LinkActivity"
         assert "<SignalToNoiseRatio>11.5</SignalToNoiseRatio>" in result.to_xml()
+        assert result.warnings == []
+
+    def test_salvage_truncated_binary(self, pipeline: Pipeline, registry: Registry, tmp_path: Path) -> None:
+        envelope = find_message(registry, "Envelope")
+        full = message_from_text(envelope.type, LINK_TEXT).to_binary()
+        path = tmp_path / "link.bin"
+        path.write_bytes(full[:-3])  # cut inside snr_db (a double)
+        with pytest.raises(DecodeError):
+            pipeline.convert_file(path, PayloadFormat.BINARY)
+        [result] = pipeline.convert_file(path, PayloadFormat.BINARY, salvage=True)
+        assert result.uci_name == "LinkActivity"
+        assert result.warnings[0] == (
+            f"input was truncated at {len(full) - 3} bytes; "
+            "dropped incomplete Envelope.link_measurements.link_statistics"
+        )
+
+    def test_salvage_leaves_complete_binary_alone(self, pipeline: Pipeline, registry: Registry, tmp_path: Path) -> None:
+        envelope = find_message(registry, "Envelope")
+        path = tmp_path / "link.bin"
+        path.write_bytes(message_from_text(envelope.type, LINK_TEXT).to_binary())
+        [result] = pipeline.convert_file(path, salvage=True)  # AUTO detects binary
+        assert result.warnings == []
+
+    def test_salvage_ignored_for_text(self, pipeline: Pipeline, data_dir: Path) -> None:
+        [result] = pipeline.convert_file(data_dir / "position.txtpb", salvage=True)
         assert result.warnings == []
 
     def test_convert_nodes(self, pipeline: Pipeline) -> None:
