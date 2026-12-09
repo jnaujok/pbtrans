@@ -21,7 +21,7 @@ import sys
 import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, TextIO, cast
 
 from . import __version__
 from .config import MappingConfig, load_config
@@ -35,6 +35,7 @@ from .xsd_index import Choice, ElementDecl, Particle, SchemaIndex, XsdError
 
 if TYPE_CHECKING:
     from .pipeline import Pipeline
+    from .server import FolderServer
 
 __all__ = ["build_parser", "main", "output_path_for", "render_uci_tree"]
 
@@ -120,6 +121,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep",
         action="store_true",
         help=f"leave handled files in place instead of moving them to {PROCESSED_DIR}/ or {FAILED_DIR}/",
+    )
+    server.add_argument(
+        "--tui",
+        action="store_true",
+        help="show server activity in a terminal interface (needs the 'tui' extra)",
     )
     convert.add_argument(
         "--kafka",
@@ -299,6 +305,13 @@ def _serve(
         msg = "-o must be a directory in server mode"
         raise ValueError(msg)
     pretty = pipeline.config.conversion.pretty
+    if args.tui:
+        # The interface owns the terminal: XML on stdout or progress lines on
+        # stderr would scribble over it, so progress goes to its log panel.
+        if publisher is None and args.output is None:
+            msg = "--tui needs somewhere to send output: add -o DIR and/or --kafka"
+            raise ValueError(msg)
+        console, err = err, cast("TextIO", _LogStream(logging.getLogger("pbtrans.server")))
 
     def write_results(path: Path, results: Sequence[ConversionResult]) -> None:
         for number, result in enumerate(results, start=1):
@@ -328,6 +341,8 @@ def _serve(
         settle=args.settle,
         archive=not args.keep,
     )
+    if args.tui:
+        return _run_tui(server, args, publisher, console)
     stop = threading.Event()
     _stop_on_sigterm(stop)
     print(f"watching {args.server} for {args.pattern} (Ctrl-C to stop)", file=err)
@@ -337,6 +352,57 @@ def _serve(
         stop.set()
     print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
     return EXIT_OK
+
+
+def _run_tui(server: FolderServer, args: argparse.Namespace, publisher: Publisher | None, err: TextIO) -> int:
+    """Run server mode inside the Textual interface."""
+    try:
+        from .tui import ServerApp  # noqa: PLC0415 - optional dependency
+    except ImportError as exc:
+        msg = "--tui needs Textual: poetry install --extras tui"
+        raise ValueError(msg) from exc
+    from .publish import topic_for  # noqa: PLC0415
+
+    destinations: list[str] = []
+    if publisher is not None:
+        destinations.append("Kafka")
+    if args.output is not None:
+        destinations.append(f"files in {args.output}")
+
+    def destination(result: ConversionResult) -> str:
+        if publisher is None:
+            return str(args.output)
+        if result.uci_name in publisher.settings.skip:
+            return "not published"
+        return topic_for(result, publisher.settings)
+
+    app = ServerApp(
+        server, poll_interval=args.poll_interval, destination=destination, output="→ " + " and ".join(destinations)
+    )
+    app.run()
+    if publisher is not None:
+        publisher.close()
+    print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
+    return EXIT_OK
+
+
+class _LogStream:
+    """A write-only text stream that turns each printed line into a log record."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        self._logger = logger
+        self._buffer = ""
+
+    def write(self, text: str) -> int:
+        self._buffer += text
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            if line:
+                self._logger.info(line)
+        return len(text)
+
+    def flush(self) -> None:
+        """Nothing is buffered beyond an unfinished line."""
 
 
 def _stop_on_sigterm(stop: threading.Event) -> None:

@@ -439,3 +439,78 @@ class TestServerWithKafka:
         assert code == EXIT_OK, err
         assert "stopped: 0 converted, 0 failed" in err
         assert (inbox / "m-PROTOBUF-1.txtpb").exists()
+
+
+class TestTui:
+    def test_needs_an_output(self, base_args: list[str], tmp_path: Path) -> None:
+        code, _, err = run(*base_args, "--server", str(tmp_path), "--tui")
+        assert code == EXIT_ERROR
+        assert "--tui needs somewhere to send output" in err
+
+    def test_missing_textual(self, base_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys
+
+        monkeypatch.setitem(sys.modules, "pbtrans.tui", None)  # makes the import fail
+        code, _, err = run(*base_args, "--server", str(tmp_path), "--tui", "-o", str(tmp_path / "out"))
+        assert code == EXIT_ERROR
+        assert "--extras tui" in err
+
+    def test_runs_app_with_destinations(
+        self, base_args: list[str], tmp_path: Path, kafka: FakeKafka, monkeypatch: pytest.MonkeyPatch, config_file: Path
+    ) -> None:
+        pytest.importorskip("textual")
+        from pbtrans.converter import ConversionResult
+        from pbtrans.tui import ServerApp
+
+        config_file.write_text(config_file.read_text() + '\n[kafka]\nskip = ["Skipped"]\n')
+        seen: dict[str, object] = {}
+
+        def fake_run(self: ServerApp) -> None:
+            import xml.etree.ElementTree as ET
+
+            seen["output"] = self.output
+            assert self.destination is not None
+            make = lambda name: ConversionResult(name, name, ET.Element(name), "")  # noqa: E731
+            seen["dest"] = [self.destination(make("PositionReport")), self.destination(make("Skipped"))]
+
+        monkeypatch.setattr(ServerApp, "run", fake_run)
+        outbox = tmp_path / "out"
+        code, _, err = run(*base_args, "--server", str(tmp_path), "--tui", "--kafka", "-o", str(outbox))
+        assert code == EXIT_OK, err
+        assert seen["output"] == f"→ Kafka and files in {outbox}"
+        assert seen["dest"] == ["PositionReport", "not published"]
+        assert "stopped: 0 converted, 0 failed" in err
+
+    def test_files_only_destination(
+        self, base_args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("textual")
+        import xml.etree.ElementTree as ET
+
+        from pbtrans.converter import ConversionResult
+        from pbtrans.tui import ServerApp
+
+        seen: list[str] = []
+
+        def fake_run(self: ServerApp) -> None:
+            assert self.destination is not None
+            seen.append(self.destination(ConversionResult("M", "M", ET.Element("M"), "")))
+
+        monkeypatch.setattr(ServerApp, "run", fake_run)
+        outbox = tmp_path / "out"
+        code, _, err = run(*base_args, "--server", str(tmp_path), "--tui", "-o", str(outbox))
+        assert code == EXIT_OK, err
+        assert seen == [str(outbox)]
+
+    def test_log_stream(self, caplog: pytest.LogCaptureFixture) -> None:
+        import logging
+
+        from pbtrans.cli import _LogStream
+
+        stream = _LogStream(logging.getLogger("pbtrans.test"))
+        with caplog.at_level(logging.INFO, logger="pbtrans.test"):
+            print("first line", file=stream)  # type: ignore[call-overload]
+            stream.write("partial ")
+            stream.write("line\n\n")
+            stream.flush()
+        assert [r.message for r in caplog.records] == ["first line", "partial line"]

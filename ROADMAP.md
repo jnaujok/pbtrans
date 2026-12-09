@@ -121,9 +121,9 @@ Driven by the live test feed, in this order:
    its UCI message (`PositionReportDetailed`). The broker comes from
    `KAFKA_HOST`/`KAFKA_PORT`. LinkMeasurements is held back for now (`[kafka].skip`);
    it gets special handling later.
-3. 📋 **Textual interface.** A terminal UI built with [Textual](https://textual.textualize.io/)
+3. ✅ **Textual interface.** A terminal UI built with [Textual](https://textual.textualize.io/)
    that runs the server and shows its activity live: files converted, failures,
-   publishing status.
+   where each message went, and totals (`--tui`).
 4. 📋 **Live link view.** Show each link as its own item on that screen, with its
    pointing angles, signal strength (RSSI and SNR), latency and data rates,
    updated as messages arrive.
