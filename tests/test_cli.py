@@ -123,6 +123,18 @@ class TestConvert:
         assert "input was truncated at" in err
         assert "<PositionReport" in out
 
+    def test_salvage_from_config(
+        self, base_args: list[str], registry: Registry, data_dir: Path, tmp_path: Path, config_file: Path
+    ) -> None:
+        config_file.write_text(config_file.read_text() + "\n[conversion]\nsalvage = true\n")
+        envelope = find_message(registry, "Envelope")
+        text = (data_dir / "position.txtpb").read_text()
+        path = tmp_path / "cut.bin"
+        path.write_bytes(message_from_text(envelope.type, text).to_binary()[:-2])
+        code, out, err = run(*base_args, "-f", "binary", str(path))
+        assert code == EXIT_WARNINGS, err
+        assert "<PositionReport" in out
+
     def test_decode_error(self, base_args: list[str], tmp_path: Path) -> None:
         payload = tmp_path / "p.txtpb"
         payload.write_text("nonsense_field: 1")

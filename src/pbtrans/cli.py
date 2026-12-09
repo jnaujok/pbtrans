@@ -172,7 +172,7 @@ def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     all_results: list[tuple[Path, int, ConversionResult]] = []
     had_warnings = False
     for input_path in args.inputs:
-        results = pipeline.convert_file(input_path, fmt, salvage=args.salvage)
+        results = pipeline.convert_file(input_path, fmt, salvage=args.salvage or config.conversion.salvage)
         for number, result in enumerate(results, start=1):
             all_results.append((input_path, number, result))
             for warning in result.warnings:

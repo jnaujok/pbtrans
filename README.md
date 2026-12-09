@@ -145,6 +145,7 @@ uci = "CommTerminalActivity"       # UCI message to produce
 epoch_unit = "s"    # numeric timestamps: s, ms, us or ns
 passthrough = true  # fill wrapper elements (MessageData...) from the payload itself
 strict = false
+salvage = false     # true: always convert truncated binaries (like --salvage)
 ```
 
 ### How fields are matched
