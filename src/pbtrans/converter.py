@@ -90,6 +90,16 @@ class ConversionResult:
     unmapped: list[str] = field(default_factory=list)
     source: ProtoNode | None = None
 
+    @property
+    def timestamp(self) -> str | None:
+        """The message's own time (``MessageHeader/Timestamp``), as written in the XML.
+
+        Every UCI message carries one; ``None`` if this one has none.
+        """
+        ns = f"{{{self.namespace}}}" if self.namespace else ""
+        element = self.element.find(f"{ns}MessageHeader/{ns}Timestamp")
+        return element.text if element is not None and element.text else None
+
     def to_xml(self, *, pretty: bool = True) -> str:
         """Serialize to an XML document string with the UCI default namespace."""
         root = self.element

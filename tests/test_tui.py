@@ -86,10 +86,11 @@ class TestServerApp:
             table = app.query_one("#recent", DataTable)
             await wait_for(pilot, lambda: table.row_count == 1)
             row = table.get_row_at(0)
-            assert row[1] == NAME
-            assert str(row[2]) == "converted"
-            assert row[3] == "PositionReport"
-            assert row[4] == "topic:PositionReport"
+            assert row[1] == "2025-12-09 00:00:00"  # the message's own header time
+            assert row[2] == NAME
+            assert str(row[3]) == "converted"
+            assert row[4] == "PositionReport"
+            assert row[5] == "topic:PositionReport"
             assert app.query_one("#totals", DataTable).get_row_at(0) == ["PositionReport", 1]
             status = str(app.query_one("#status", Static).render())
             assert "→ Kafka" in status
@@ -106,7 +107,8 @@ class TestServerApp:
             app.record_event(ServerEvent("retry", tmp_path / "b", [result()], "broker down"))
             await pilot.pause()  # type: ignore[attr-defined]
             rows = [app.query_one("#recent", DataTable).get_row_at(i) for i in range(2)]
-            assert [r[4] for r in rows] == ["cannot decode", "broker down"]
+            assert [r[5] for r in rows] == ["cannot decode", "broker down"]
+            assert [r[1] for r in rows] == ["-", "-"]  # no header times in these results
             text = log_text(app)
             assert "a: failed: cannot decode" in text
             assert "b: retry: broker down" in text
@@ -152,7 +154,7 @@ class TestServerApp:
                 app.record_event(ServerEvent("converted", tmp_path / f"f{index}", [result()]))
             await pilot.pause()  # type: ignore[attr-defined]
             table = app.query_one("#recent", DataTable)
-            assert [table.get_row_at(i)[1] for i in range(table.row_count)] == ["f2", "f3", "f4"]
+            assert [table.get_row_at(i)[2] for i in range(table.row_count)] == ["f2", "f3", "f4"]
 
         run(app, scenario)
 
@@ -315,5 +317,40 @@ class TestWarningTotals:
             assert rows[0] == ["PositionReport", 1]
             assert str(rows[1][0]) == "⚠ PositionReport: Kinematics: required element missing"
             assert rows[1][1] == 57000
+
+        run(app, scenario)
+
+
+class TestShortTimestamp:
+    @pytest.mark.parametrize(
+        ("stamp", "shown"),
+        [
+            ("2030-01-02T03:04:05.123456789Z", "2030-01-02 03:04:05.123"),
+            ("2030-01-02T03:04:05Z", "2030-01-02 03:04:05"),
+            ("2030-01-02T03:04:05.1Z", "2030-01-02 03:04:05.1"),
+            ("not a time", "not a time"),
+            (None, "-"),
+            ("", "-"),
+        ],
+    )
+    def test_formats(self, stamp: str | None, shown: str) -> None:
+        assert tui._short_timestamp(stamp) == shown
+
+    def test_one_file_with_two_times(self, server: FolderServer, tmp_path: Path) -> None:
+        import xml.etree.ElementTree as ET
+
+        def stamped(when: str) -> ConversionResult:
+            root = ET.Element("PositionReport")
+            ET.SubElement(ET.SubElement(root, "MessageHeader"), "Timestamp").text = when
+            return ConversionResult("PositionReport", "P", root, "")
+
+        app = ServerApp(server, poll_interval=60)
+
+        async def scenario(pilot: object) -> None:
+            first, second = stamped("2030-01-01T00:00:00Z"), stamped("2030-01-01T00:00:01Z")
+            app.record_event(ServerEvent("converted", tmp_path / "x", [first, second, first]))
+            await pilot.pause()  # type: ignore[attr-defined]
+            row = app.query_one("#recent", DataTable).get_row_at(0)
+            assert row[1] == "2030-01-01 00:00:00, 2030-01-01 00:00:01"
 
         run(app, scenario)

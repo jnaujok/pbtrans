@@ -195,8 +195,10 @@ poetry run pbtrans convert -p feed.proto -c pbtrans.toml --server /data/incoming
 ```
 
 * **Status bar:** the folder being watched, where output goes, and running totals.
-* **Activity tab:** every handled file with its messages and where each went (a topic,
-  "not published", or the output folder), plus a log panel for warnings and errors.
+* **Activity tab:** every handled file with the time it was handled, the message's own
+  time (`MessageHeader/Timestamp`, UTC, to the millisecond), its messages and where each
+  went (a topic, "not published", or the output folder), plus a log panel for progress,
+  warnings and errors.
 * **Totals tab:** a count per UCI message type.
 * **Keys:** `p` pauses and resumes scanning (files wait in the folder), `c` clears the
   log, `q` quits.
