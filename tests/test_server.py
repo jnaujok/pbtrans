@@ -92,6 +92,27 @@ class TestScanOnce:
         assert sink.calls == []
         assert path.exists()
 
+    def test_stop_ends_scan_before_next_file(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        import threading
+
+        stop = threading.Event()
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        text = (data_dir / "position.txtpb").read_text()
+        for n in range(3):
+            drop(tmp_path, clock, text, name=f"m-PROTOBUF-{n}.txtpb")
+        server.scan_once(stop)
+
+        def stop_after_first(path: Path, results: Sequence[ConversionResult]) -> None:
+            sink(path, results)
+            stop.set()
+
+        server.sinks = [stop_after_first]
+        assert server.scan_once(stop) == 1
+        assert [name for name, _ in sink.calls] == ["m-PROTOBUF-0.txtpb"]
+
     def test_growing_file_waits(self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path) -> None:
         sink = Recorder()
         server = make_server(pipeline, tmp_path, clock, sinks=[sink])

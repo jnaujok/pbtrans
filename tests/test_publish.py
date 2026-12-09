@@ -147,8 +147,8 @@ class TestPublisher:
     def test_undelivered_at_timeout(self) -> None:
         producer = FakeProducer()
         producer.leftover = 3
-        with pytest.raises(PublishError, match=r"3 record\(s\) still undelivered after 1.5 s"):
-            Publisher(producer, KafkaSettings()).close(timeout=1.5)
+        with pytest.raises(PublishError, match=r"3 record\(s\) still undelivered after 0.3 s"):
+            Publisher(producer, KafkaSettings()).close(timeout=0.3)
 
     def test_refused_record(self) -> None:
         publisher = Publisher(FakeProducer(refuse=BufferError("queue full")), KafkaSettings())
@@ -252,3 +252,56 @@ class TestMakeProducer:
         pytest.importorskip("confluent_kafka")
         producer = make_producer(KafkaSettings(), "localhost:1")
         assert hasattr(producer, "produce")
+
+
+class PurgingProducer(FakeProducer):
+    """A producer whose records never arrive, with confluent-kafka's purge()."""
+
+    def __init__(self, purge_error: Exception | None = None) -> None:
+        super().__init__()
+        self.leftover = 2
+        self.purged = 0
+        self.purge_error = purge_error
+
+    def purge(self) -> None:
+        self.purged += 1
+        if self.purge_error is not None:
+            raise self.purge_error
+        self.leftover = 0
+
+
+class TestAbort:
+    def test_abort_ends_a_long_flush_quickly(self) -> None:
+        import threading
+        import time
+
+        producer = PurgingProducer()
+        publisher = Publisher(producer, KafkaSettings())
+        threading.Timer(0.1, publisher.abort).start()
+        start = time.monotonic()
+        with pytest.raises(PublishError, match=r"2 record\(s\) still undelivered when stopped"):
+            publisher.flush(timeout=30)
+        assert time.monotonic() - start < 2
+        assert producer.purged == 1
+
+    def test_after_abort_close_does_not_wait(self) -> None:
+        producer = PurgingProducer()
+        publisher = Publisher(producer, KafkaSettings())
+        publisher.abort()
+        with pytest.raises(PublishError, match="when stopped"):
+            publisher.close(timeout=30)
+        publisher.close()  # purged: nothing left, so nothing to report
+
+    def test_purge_failure_is_ignored(self) -> None:
+        publisher = Publisher(PurgingProducer(RuntimeError("gone")), KafkaSettings())
+        publisher.abort()
+        with pytest.raises(PublishError, match="when stopped"):
+            publisher.flush()
+
+    def test_producer_without_purge(self) -> None:
+        producer = FakeProducer()
+        producer.leftover = 1
+        publisher = Publisher(producer, KafkaSettings())
+        publisher.abort()
+        with pytest.raises(PublishError, match="1 record"):
+            publisher.flush()
