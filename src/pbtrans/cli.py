@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from . import __version__
 from .config import load_config
@@ -27,7 +29,11 @@ from .converter import ConversionError, ConversionResult
 from .decoder import DecodeError, PayloadFormat
 from .proto_compiler import ProtoCompileError
 from .proto_loader import SchemaLoadError, iter_messages, load_registry
+from .server import DEFAULT_PATTERN, FAILED_DIR, PROCESSED_DIR
 from .xsd_index import Choice, ElementDecl, Particle, SchemaIndex, XsdError
+
+if TYPE_CHECKING:
+    from .pipeline import Pipeline
 
 __all__ = ["build_parser", "main", "output_path_for", "render_uci_tree"]
 
@@ -70,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     convert = sub.add_parser("convert", parents=[schema, xsd], help="convert payload files to UCI XML")
-    convert.add_argument("inputs", nargs="+", type=Path, help="payload files")
+    convert.add_argument("inputs", nargs="*", type=Path, help="payload files (omit with --server)")
     convert.add_argument("-c", "--config", type=Path, help="mapping config (TOML)")
     convert.add_argument("-m", "--message", help="top-level (envelope) message name")
     convert.add_argument(
@@ -88,6 +94,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--salvage",
         action="store_true",
         help="convert the complete part of truncated binary messages (e.g. cut off by a UDP packet limit)",
+    )
+    server = convert.add_argument_group("server mode")
+    server.add_argument(
+        "--server",
+        type=Path,
+        metavar="DIR",
+        help="watch DIR and convert files as they arrive, until stopped (Ctrl-C or SIGTERM)",
+    )
+    server.add_argument(
+        "--pattern", default=DEFAULT_PATTERN, help=f"files to pick up in server mode (default: {DEFAULT_PATTERN})"
+    )
+    server.add_argument(
+        "--poll-interval", type=float, default=0.5, metavar="SEC", help="seconds between folder scans (default 0.5)"
+    )
+    server.add_argument(
+        "--settle",
+        type=float,
+        default=0.5,
+        metavar="SEC",
+        help="seconds a file must be unchanged before it is read (default 0.5)",
+    )
+    server.add_argument(
+        "--keep",
+        action="store_true",
+        help=f"leave handled files in place instead of moving them to {PROCESSED_DIR}/ or {FAILED_DIR}/",
     )
     convert.add_argument(
         "--validate", action="store_true", help="validate output with xmlschema (slow; needs the 'validate' extra)"
@@ -157,10 +188,13 @@ def _load_index(xsd: str | None) -> SchemaIndex:
 
 
 def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
-    """Implement ``pbtrans convert``."""
+    """Implement ``pbtrans convert`` (files, or a watched folder with ``--server``)."""
     # Imported here to keep `pbtrans --help` fast.
     from .pipeline import Pipeline  # noqa: PLC0415
 
+    if bool(args.inputs) == bool(args.server):
+        msg = "give either payload files or --server DIR, not both"
+        raise ValueError(msg)
     config = load_config(args.config)
     if args.strict:
         config.conversion.strict = True
@@ -168,11 +202,14 @@ def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     registry = load_registry(args.proto, args.include)
     pipeline = Pipeline(registry, index, config, envelope=args.message)
     fmt = PayloadFormat(args.format)
+    salvage = args.salvage or config.conversion.salvage
+    if args.server:
+        return _serve(args, pipeline, out, err, fmt=fmt, salvage=salvage)
 
     all_results: list[tuple[Path, int, ConversionResult]] = []
     had_warnings = False
     for input_path in args.inputs:
-        results = pipeline.convert_file(input_path, fmt, salvage=args.salvage or config.conversion.salvage)
+        results = pipeline.convert_file(input_path, fmt, salvage=salvage)
         for number, result in enumerate(results, start=1):
             all_results.append((input_path, number, result))
             for warning in result.warnings:
@@ -189,14 +226,65 @@ def _cmd_convert(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             for problem in validate_xml(xml_text, args.xsd):
                 had_warnings = True
                 print(f"invalid: {input_path}: {result.uci_name}: {problem}", file=err)
-        target = output_path_for(args.output, input_path, number, result.uci_name, len(all_results))
-        if target is None:
-            out.write(xml_text)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(xml_text, encoding="utf-8")
-            print(f"wrote {target}", file=err)
+        _write(xml_text, output_path_for(args.output, input_path, number, result.uci_name, len(all_results)), out, err)
     return EXIT_WARNINGS if had_warnings else EXIT_OK
+
+
+def _write(xml_text: str, target: Path | None, out: TextIO, err: TextIO) -> None:
+    """Write one document to ``target``, or to stdout when it is ``None``."""
+    if target is None:
+        out.write(xml_text)
+        out.flush()  # server mode: show each message as it is converted
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(xml_text, encoding="utf-8")
+    print(f"wrote {target}", file=err)
+
+
+def _serve(
+    args: argparse.Namespace, pipeline: Pipeline, out: TextIO, err: TextIO, *, fmt: PayloadFormat, salvage: bool
+) -> int:
+    """Run server mode until interrupted."""
+    from .server import FolderServer  # noqa: PLC0415
+
+    if not args.server.is_dir():
+        msg = f"--server: {args.server} is not a directory"
+        raise ValueError(msg)
+    if args.output is not None and args.output.suffix.lower() == ".xml":
+        msg = "-o must be a directory in server mode"
+        raise ValueError(msg)
+    pretty = pipeline.config.conversion.pretty
+
+    def write_results(path: Path, results: Sequence[ConversionResult]) -> None:
+        for number, result in enumerate(results, start=1):
+            target = output_path_for(args.output, path, number, result.uci_name, 2) if args.output else None
+            _write(result.to_xml(pretty=pretty), target, out, err)
+
+    server = FolderServer(
+        pipeline,
+        args.server,
+        sinks=[write_results],
+        pattern=args.pattern,
+        fmt=fmt,
+        salvage=salvage,
+        settle=args.settle,
+        archive=not args.keep,
+    )
+    stop = threading.Event()
+    _stop_on_sigterm(stop)
+    print(f"watching {args.server} for {args.pattern} (Ctrl-C to stop)", file=err)
+    try:
+        server.run(stop, args.poll_interval)
+    except KeyboardInterrupt:
+        stop.set()
+    print(f"stopped: {server.converted} converted, {server.failed} failed", file=err)
+    return EXIT_OK
+
+
+def _stop_on_sigterm(stop: threading.Event) -> None:
+    """Make SIGTERM (``docker stop``, systemd) stop the server cleanly."""
+    if threading.current_thread() is threading.main_thread():  # signals only work there
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
 
 def output_path_for(output: Path | None, input_path: Path, number: int, uci_name: str, total: int) -> Path | None:
