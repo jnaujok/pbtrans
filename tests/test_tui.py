@@ -180,7 +180,7 @@ class TestLinksTab:
         return ServerApp(server, poll_interval=60, links=LinkTracker([source]), clock=lambda: clock[0])
 
     @staticmethod
-    def radio(*entries: tuple[str, float]) -> ConversionResult:
+    def radio(*entries: tuple[str, float], stamp: str | None = None) -> ConversionResult:
         import xml.etree.ElementTree as ET
 
         from pbtrans.decoder import ProtoField, ProtoNode
@@ -196,7 +196,10 @@ class TestLinksTab:
             for p, q in entries
         ]
         node = ProtoNode("pkg.RadioStatus", [ProtoField("entries", "entries", "message", items, True, repeated=True)])
-        return ConversionResult("RadioStatus", node.type_name, ET.Element("x"), "", source=node)
+        root = ET.Element("x")
+        if stamp is not None:
+            ET.SubElement(ET.SubElement(root, "MessageHeader"), "Timestamp").text = stamp
+        return ConversionResult("RadioStatus", node.type_name, root, "", source=node)
 
     def test_rows_update_in_place_and_age(self, server: FolderServer, tmp_path: Path) -> None:
         clock = [100.0]
@@ -222,6 +225,29 @@ class TestLinksTab:
             app._refresh_link_ages()
             assert str(table.get_row_at(1)[4]) == "10 min"
             assert b[0] == "b"
+
+        run(app, scenario)
+
+    def test_ages_follow_message_time_then_wall_clock(self, server: FolderServer, tmp_path: Path) -> None:
+        clock = [1000.0]  # wall clock: barely moves while a backlog replays
+        app = self.make_app(server, clock)
+
+        async def scenario(pilot: object) -> None:
+            table = app.query_one("#links", DataTable)
+            app.record_event(
+                ServerEvent("converted", tmp_path / "1", [self.radio(("a", 1.0), stamp="2030-01-01T00:00:00Z")])
+            )
+            app.record_event(
+                ServerEvent("converted", tmp_path / "2", [self.radio(("b", 1.0), stamp="2030-01-01T00:01:30Z")])
+            )
+            await pilot.pause()  # type: ignore[attr-defined]
+            # 90 s of feed time went by between the reports, though no wall time did.
+            assert str(table.get_row_at(0)[4]) == "90 s"
+            assert str(table.get_row_at(1)[4]) == "0 s"
+            clock[0] += 20  # the feed goes quiet: the wall clock carries the ages on
+            app._refresh_link_ages()
+            assert str(table.get_row_at(0)[4]) == "110 s"
+            assert str(table.get_row_at(1)[4]) == "20 s"
 
         run(app, scenario)
 
@@ -354,3 +380,53 @@ class TestShortTimestamp:
             assert row[1] == "2030-01-01 00:00:00, 2030-01-01 00:00:01"
 
         run(app, scenario)
+
+
+class TestMessageClock:
+    def test_wall_time_until_a_message(self) -> None:
+        wall = [500.0]
+        clock = tui.MessageClock(lambda: wall[0])
+        assert clock.now() == 500.0
+        assert clock.observe(None) == 500.0  # no timestamp: files under "now"
+        assert clock.now() == 500.0
+
+    def test_follows_messages_and_runs_on_when_idle(self) -> None:
+        wall = [500.0]
+        clock = tui.MessageClock(lambda: wall[0])
+        t0 = tui._parse_timestamp("2030-01-01T00:00:00Z")
+        assert t0 is not None
+        assert clock.observe("2030-01-01T00:00:00Z") == t0
+        assert clock.now() == t0
+        wall[0] += 5
+        assert clock.now() == t0 + 5
+        assert clock.observe("2030-01-01T00:01:00Z") == t0 + 60  # the feed's time wins over the wall
+        assert clock.now() == t0 + 60
+
+    def test_older_message_does_not_wind_back(self) -> None:
+        wall = [500.0]
+        clock = tui.MessageClock(lambda: wall[0])
+        t0 = clock.observe("2030-01-01T00:01:00Z")
+        wall[0] += 5
+        assert clock.observe("2030-01-01T00:00:00Z") == t0 - 60  # filed under its own time
+        assert clock.now() == t0  # but "now" stays at the newest message
+        assert clock.observe("garbage") == t0
+
+
+class TestParseTimestamp:
+    @pytest.mark.parametrize(
+        ("stamp", "expected"),
+        [
+            ("2030-01-02T03:04:05Z", "2030-01-02T03:04:05+00:00"),
+            ("2030-01-02T03:04:05.123456789Z", "2030-01-02T03:04:05.123456+00:00"),
+            ("2030-01-02T03:04:05.5", "2030-01-02T03:04:05.5+00:00"),
+            ("2030-01-02T05:04:05+02:00", "2030-01-02T03:04:05+00:00"),
+        ],
+    )
+    def test_parses(self, stamp: str, expected: str) -> None:
+        from datetime import datetime
+
+        assert tui._parse_timestamp(stamp) == datetime.fromisoformat(expected).timestamp()
+
+    @pytest.mark.parametrize("stamp", [None, "", "yesterday", "2030-13-01T00:00:00Z"])
+    def test_rejects(self, stamp: str | None) -> None:
+        assert tui._parse_timestamp(stamp) is None
