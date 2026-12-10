@@ -33,7 +33,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import ClassVar
 
 from rich.text import Text
@@ -135,7 +135,9 @@ class ServerApp(App[None]):
             shows nothing in that column.
         output: One line naming where output goes (for the status bar).
         links: Tracks links for the Links tab; ``None`` hides the tab.
-        clock: Time source for link ages; replaced in tests.
+        clock: Wall-clock time source; replaced in tests. Link ages are
+            measured in *message* time (see :class:`MessageClock`) and fall
+            back to this only to keep ages moving when the feed goes quiet.
         on_stop: Called on the UI thread as soon as the user quits, before the
             screen closes; used to abort a Kafka flush that would otherwise
             keep the server thread busy.
@@ -172,6 +174,7 @@ class ServerApp(App[None]):
         self.output = output
         self.links = links
         self.clock = clock
+        self.message_clock = MessageClock(clock)
         self.totals = Totals()
         self.paused = False
         self.on_stop = on_stop
@@ -305,10 +308,13 @@ class ServerApp(App[None]):
             table.remove_row(table.ordered_rows[0].key)
         table.scroll_end(animate=False)
         if event.kind == "converted" and self.links is not None:
-            now = self.clock()
-            changed = {key for result in event.results for key in self.links.update(result, now)}
+            changed: set[str] = set()
+            for result in event.results:
+                when = self.message_clock.observe(result.timestamp)
+                changed.update(self.links.update(result, when))
             if changed:
                 self._refresh_links(changed)
+                self._refresh_link_ages()  # message time moved: every link's age did too
         if event.kind != "converted":
             self.write_log(Text(f"{event.path.name}: {event.kind}: {event.error}", style=_KIND_STYLE[event.kind]))
         self._refresh_totals()
@@ -319,7 +325,7 @@ class ServerApp(App[None]):
         assert self.links is not None
         table = self.query_one("#links", DataTable)
         columns = self.links.columns
-        now = self.clock()
+        now = self.message_clock.now()
         for link in self.links.links():
             if link.key not in keys:
                 continue
@@ -342,7 +348,7 @@ class ServerApp(App[None]):
         if self.links is None:  # pragma: no cover - the timer only runs with links
             return
         table = self.query_one("#links", DataTable)
-        now = self.clock()
+        now = self.message_clock.now()
         for link in self.links.links():
             if link.key in table.rows:
                 table.update_cell(link.key, "age", _age_text(now - link.updated), update_width=True)
@@ -387,6 +393,67 @@ class ServerApp(App[None]):
     def action_clear_log(self) -> None:
         """Empty the log panel."""
         self.query_one("#log", RichLog).clear()
+
+
+class MessageClock:
+    """ "Now" for link ages, in the feed's own time.
+
+    Each converted message moves the clock to its header timestamp (never
+    backwards). Between messages the clock runs on with the wall clock from
+    there, so while messages stream in, ages are message time minus the
+    link's last report, and a backlog replayed at speed shows the ages the
+    feed really had; only once the feed goes quiet does the wall clock carry
+    the ages on. Messages without a usable timestamp count as arriving "now".
+
+    Args:
+        wall: Wall-clock time source (seconds since the epoch).
+    """
+
+    def __init__(self, wall: Callable[[], float] = time.time) -> None:
+        self._wall = wall
+        self._latest: float | None = None  # newest message time seen
+        self._seen_at = 0.0  # wall time when it was seen
+
+    def now(self) -> float:
+        """Current time on the message clock (wall time until a message arrives)."""
+        wall = self._wall()
+        if self._latest is None:
+            return wall
+        return self._latest + (wall - self._seen_at)
+
+    def observe(self, stamp: str | None) -> float:
+        """Record a message's header time; return the time to file it under."""
+        when = _parse_timestamp(stamp)
+        if when is None:
+            return self.now()
+        wall = self._wall()
+        if self._latest is None or when >= self._latest:
+            self._latest, self._seen_at = when, wall
+        else:  # an older message (out of order): don't wind the clock back
+            self._seen_at = wall
+        return when
+
+
+def _parse_timestamp(stamp: str | None) -> float | None:
+    """UCI ``DateTimeType`` text to epoch seconds; ``None`` if missing or odd.
+
+    Fractions beyond microseconds (UCI allows nanoseconds) are cut, since
+    ``datetime`` stops at microseconds; a bare time is taken as UTC.
+    """
+    if not stamp:
+        return None
+    text = stamp.strip().replace("Z", "+00:00")
+    date_part, sep, rest = text.partition(".")
+    if sep:
+        digits = len(rest) - len(rest.lstrip("0123456789"))
+        text = f"{date_part}.{rest[: min(digits, 6)]}{rest[digits:]}"
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.timestamp()
 
 
 def _age_text(seconds: float) -> Text:

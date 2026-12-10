@@ -216,8 +216,10 @@ to send output.
 With `[[links]]` in the config, a **Links** tab shows one row per communication link,
 updated as messages arrive. Each row merges whatever every configured message says
 about that link, and shows how many reports it has had and how long ago the last
-one came. Ages turn yellow after 10 s and red after 60 s, so a silent link stands
-out. Link details come from the decoded protobuf, so they don't need a place in the
+one came. Ages are measured in message time: the newest message's header timestamp
+minus the link's last report, so a backlog replayed at speed shows the ages the feed
+really had. When no messages are coming in, ages keep counting on the wall clock.
+Ages turn yellow after 10 s and red after 60 s, so a silent link stands out. Link details come from the decoded protobuf, so they don't need a place in the
 UCI schema.
 
 ```toml
