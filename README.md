@@ -180,8 +180,10 @@ Ctrl-C or SIGTERM. It needs no extra packages and works on network mounts.
 * A file is read once its size and timestamp stop changing for `--settle` seconds, so
   half-written files are never read.
 * Files are converted oldest first: by creation time where the filesystem reports it
-  (Windows, macOS), otherwise by modification time (Linux and WSL don't report creation
-  time). Ties go to the `YYYYmmdd-HHMMss` date and time in the file name, then the name.
+  (Windows, macOS). Linux and WSL don't report creation time, so there the
+  `YYYYmmdd-HHMMss` date and time in the file name is used (it survives `cp` and
+  unzipping, which reset file times), then the modification time for names without
+  one. Ties go to the modification time, then the name.
   Order is strict: a newer file waits while an older one is still being written, or
   while its output is being retried.
 * Converted files move to `DIR/processed/` and files that fail to convert move to

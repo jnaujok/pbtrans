@@ -221,19 +221,32 @@ class TestScanOnce:
         assert server.scan_once() == 3
         assert [name for name, _ in sink.calls] == ["c-PROTOBUF.txtpb", "b-PROTOBUF.txtpb", "a-PROTOBUF.txtpb"]
 
-    def test_same_time_falls_back_to_name_timestamp(
+    def test_name_stamp_beats_modified_time(
         self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
     ) -> None:
-        # All copied at once (same file times); the stamps in the names say the real order,
-        # which plain name order would get wrong here.
+        # Copied in the wrong order (so modification times disagree); the stamps in
+        # the names say when the files were really made, and they win.
         sink = Recorder()
         server = make_server(pipeline, tmp_path, clock, sinks=[sink])
-        names = ["a-PROTOBUF-20300101-000002.txtpb", "b-PROTOBUF-20300101-000001.txtpb", "c-PROTOBUF-nostamp.txtpb"]
-        for name in names:
-            drop(tmp_path, clock, (data_dir / "position.txtpb").read_text(), name=name)
+        text = (data_dir / "position.txtpb").read_text()
+        older, newer = "a-PROTOBUF-20300101-000001.txtpb", "b-PROTOBUF-20300101-000002.txtpb"
+        drop(tmp_path, clock, text, name=newer, age=20)  # copied first
+        drop(tmp_path, clock, text, name=older, age=10)
         server.scan_once()
         server.scan_once()
-        assert [name for name, _ in sink.calls] == [names[1], names[0], names[2]]
+        assert [name for name, _ in sink.calls] == [older, newer]
+
+    def test_unstamped_names_use_modified_time(
+        self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
+    ) -> None:
+        sink = Recorder()
+        server = make_server(pipeline, tmp_path, clock, sinks=[sink])
+        text = (data_dir / "position.txtpb").read_text()
+        drop(tmp_path, clock, text, name="z-PROTOBUF.txtpb", age=20)
+        drop(tmp_path, clock, text, name="a-PROTOBUF.txtpb", age=10)
+        server.scan_once()
+        server.scan_once()
+        assert [name for name, _ in sink.calls] == ["z-PROTOBUF.txtpb", "a-PROTOBUF.txtpb"]
 
     def test_same_time_falls_back_to_name(
         self, pipeline: Pipeline, tmp_path: Path, clock: Clock, data_dir: Path
@@ -468,12 +481,31 @@ class TestCreationTime:
         stat = SimpleNamespace(st_birthtime=100, st_mtime=200.0)
         assert creation_time(stat) == 100.0  # type: ignore[arg-type]
 
+    def test_name_stamp_without_birthtime(self) -> None:
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from pbtrans.server import creation_time
+
+        stat = SimpleNamespace(st_mtime=200.0)
+        expected = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC).timestamp()
+        assert creation_time(stat, "m-20300102-030405.bin") == expected  # type: ignore[arg-type]
+
+    def test_birthtime_beats_name_stamp(self) -> None:
+        from types import SimpleNamespace
+
+        from pbtrans.server import creation_time
+
+        stat = SimpleNamespace(st_birthtime=100, st_mtime=200.0)
+        assert creation_time(stat, "m-20300102-030405.bin") == 100.0  # type: ignore[arg-type]
+
     def test_modified_time_otherwise(self) -> None:
         from types import SimpleNamespace
 
         from pbtrans.server import creation_time
 
         assert creation_time(SimpleNamespace(st_mtime=200.0)) == 200.0  # type: ignore[arg-type]
+        assert creation_time(SimpleNamespace(st_mtime=200.0), "plain.bin") == 200.0  # type: ignore[arg-type]
 
 
 class TestNameTimestamp:
