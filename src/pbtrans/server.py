@@ -114,9 +114,9 @@ _NAME_STAMP = re.compile(r"(?<!\d)(\d{8})-(\d{6})(?!\d)")
 def name_timestamp(name: str) -> float:
     """The ``YYYYmmdd-HHMMss`` date and time in a file name, as UTC seconds.
 
-    The last tie-breaker for ordering, after creation and modification time:
-    many feeds name files by when they were written, which survives copying
-    when file times don't. Returns ``inf`` (sorts last) when there is none.
+    Used for ordering where the filesystem has no creation time: many feeds
+    name files by when they were written, which survives copying when file
+    times don't. Returns ``inf`` when there is none.
     """
     for match in _NAME_STAMP.finditer(name):
         try:
@@ -127,16 +127,24 @@ def name_timestamp(name: str) -> float:
     return math.inf
 
 
-def creation_time(stat: os.stat_result) -> float:
-    """When a file was created, as well as the platform can tell.
+def creation_time(stat: os.stat_result, name: str = "") -> float:
+    """When a file was created, as well as can be told.
 
-    ``st_birthtime`` exists on Windows, macOS and the BSDs. Linux (WSL
-    included) doesn't report it through ``os.stat``, and ``st_ctime`` there is
-    the last metadata change, not creation, so the modification time stands in:
-    for files written once and dropped into the folder the two are the same.
+    In order of preference:
+
+    1. ``st_birthtime``, on Windows, macOS and the BSDs.
+    2. The ``YYYYmmdd-HHMMss`` stamp in the file name (:func:`name_timestamp`).
+       Linux (WSL included) doesn't report creation time through ``os.stat``,
+       and ``st_ctime`` there is the last metadata change, not creation. The
+       name is next best: plain ``cp`` or unzipping resets modification
+       times to when the copy ran, but the name keeps when the file was made.
+    3. The modification time, for names without a stamp.
     """
     birth = getattr(stat, "st_birthtime", None)
-    return float(birth) if birth is not None else stat.st_mtime
+    if birth is not None:
+        return float(birth)
+    stamp = name_timestamp(name)
+    return stamp if stamp != math.inf else stat.st_mtime
 
 
 @dataclass
@@ -201,9 +209,9 @@ class FolderServer:
     def scan_once(self, stop: threading.Event | None = None) -> int:
         """Look at the folder once and handle every settled file.
 
-        Files are handled oldest first by :func:`creation_time`, then
-        modification time, then the date and time in the name
-        (:func:`name_timestamp`), then the name itself. Order is kept strictly: the scan stops
+        Files are handled oldest first by :func:`creation_time` (birth
+        time, else the date and time in the name, else modification time),
+        then modification time, then the name itself. Order is kept strictly: the scan stops
         at the first file that isn't ready yet (still being written) or whose
         output failed (to be retried), rather than skipping ahead to newer
         files. Converting a file that fails goes to ``failed/`` and does not
@@ -229,7 +237,7 @@ class FolderServer:
         # Pass 1: look at every file (the bookkeeping for "unchanged since the
         # last scan" needs them all) and note when each was created.
         next_report = _time.monotonic() + PROGRESS_EVERY
-        queue: list[tuple[float, float, float, str, Path]] = []
+        queue: list[tuple[float, float, str, Path]] = []
         for checked, path in enumerate(candidates):
             if stop is not None and stop.is_set():
                 break
@@ -242,7 +250,7 @@ class FolderServer:
                 self.pending -= 1
                 continue
             current[path] = _Seen(stat.st_size, stat.st_mtime)
-            queue.append((creation_time(stat), stat.st_mtime, name_timestamp(path.name), path.name, path))
+            queue.append((creation_time(stat, path.name), stat.st_mtime, path.name, path))
         # Pass 2: handle them oldest first, without skipping ahead.
         queue.sort()
         for *_, path in queue:
